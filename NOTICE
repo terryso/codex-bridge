@@ -1,0 +1,20 @@
+codex-bridge
+Copyright 2026 terryso
+
+Licensed under the Apache License, Version 2.0. The license text is in LICENSE.
+
+codex-bridge is not an OpenAI project.
+
+Its protocol documentation refers to the source of Codex
+(https://github.com/openai/codex, Copyright OpenAI, Apache License 2.0): the wire format in
+src/protocol.js and the notes in docs/protocol.md.
+
+The run lifecycle code was ported from zcode-bridge
+(https://github.com/terryso/zcode-bridge, Copyright 2026 terryso, Apache License 2.0):
+
+  bin/codex-bridge   the launcher
+  src/args.js        the command line of `run` and `start`
+  src/protocol.js    the protocol client
+  src/reporter.js    progress events and log lines
+  src/result.js      the result document and the exit codes
+  src/runs.js        the run registry

@@ -1,0 +1,21 @@
+{
+  "name": "codex-bridge",
+  "version": "0.1.0",
+  "description": "Let external agents and scripts launch tasks in OpenAI Codex over the app-server protocol, and get one JSON result per task.",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "codex-bridge": "./bin/codex-bridge"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "scripts": {
+    "test": "node --test test/unit/",
+    "test:e2e": "node --test --test-concurrency=1 test/e2e/"
+  }
+}

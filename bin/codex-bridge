@@ -1,0 +1,33 @@
+#!/bin/sh
+# codex-bridge launcher. Finds a Node.js runtime and runs src/cli.js.
+#
+# Runtime preference:
+#   1. $CODEX_BRIDGE_NODE          — explicit path to a node binary
+#   2. node >= 20 on PATH
+set -eu
+
+# Resolve this script through symlinks so it also works from a bin directory on PATH.
+target=$0
+while [ -L "$target" ]; do
+  link=$(readlink "$target")
+  case $link in
+    /*) target=$link ;;
+    *) target=$(dirname -- "$target")/$link ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd -P)
+ENTRY=$SCRIPT_DIR/../src/cli.js
+
+NODE=""
+if [ -n "${CODEX_BRIDGE_NODE:-}" ]; then
+  NODE=$CODEX_BRIDGE_NODE
+elif command -v node >/dev/null 2>&1 && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' 2>/dev/null; then
+  NODE=$(command -v node)
+fi
+
+if [ -z "$NODE" ]; then
+  echo "codex-bridge: no Node.js runtime found. Install Node.js 20+, or set CODEX_BRIDGE_NODE." >&2
+  exit 127
+fi
+
+exec "$NODE" "$ENTRY" "$@"
