@@ -20,7 +20,9 @@ export function validText(text) {
 }
 
 function questionView(q) {
-  return { question: q?.question ?? q?.title, header: q?.header, options: q?.options, isOther: q?.isOther };
+  const options = Array.isArray(q.options) ? q.options.map((option) => typeof option === "string"
+    ? option : { label: option?.label, description: option?.description }) : undefined;
+  return { question: q.question ?? q.title, header: q.header, options, isOther: q.isOther };
 }
 
 export class TurnControl {
@@ -68,7 +70,10 @@ export class TurnControl {
     if (!items.length || items.length + this.#pending.size > MAX_PENDING) return false;
     for (const { key, view } of items) {
       const detail = JSON.stringify({ key, view });
-      if (Buffer.byteLength(detail) > MAX_DETAIL_BYTES || this.redact(detail) !== detail) return false;
+      if (Buffer.byteLength(detail) > MAX_DETAIL_BYTES || sensitive.test(detail)) return false;
+      // Inspect the values, not the field names. An answer of "command" must
+      // not suppress every subsequent approval just because it has that key.
+      if (JSON.stringify(this.sanitize(view)) !== JSON.stringify(view)) return false;
       // Reserve room for the envelope too, including escaped routing ids.
       if (Buffer.byteLength(JSON.stringify([this.threadId, this.turnId, view])) > 3700) return false;
     }
@@ -175,7 +180,7 @@ export class TurnControl {
     const supported = Array.isArray(questions) && questions.length <= MAX_PENDING
       && questions.every((q) => typeof q?.title === "string" && !q.isSecret);
     if (supported && this.#add({ kind: "asyncQuestion", entry, resolutions: [] }, questions.map((q) => ({ view: questionView(q) })))) {
-      entry.questions = questions.map(({ title, options }) => ({ title, options }));
+      entry.questions = questions.map((q) => ({ title: q.title, options: questionView(q).options }));
       entry.resolution = "pending";
     } else {
       entry.questions = [];
@@ -210,7 +215,7 @@ export class TurnControl {
     if (command === "steer" || command === "answer") {
       if (!validText(text)) return refused("invalid-text");
     } else if (!["approve", "deny"].includes(command) || text !== undefined) return refused("invalid-command");
-    if (command === "steer") return id === undefined ? this.#steer(text) : refused("invalid-command");
+    if (command === "steer") return id === undefined ? this.#steer(text, { opId }) : refused("invalid-command");
     const item = this.#pending.get(id);
     if (!item) return refused("not-pending");
     const { group, key, view } = item;
@@ -222,33 +227,36 @@ export class TurnControl {
     // Claim synchronously. No second client can answer during an async write.
     group.ids.delete(id);
     this.#pending.delete(id);
-    if (text !== undefined) this.#submitted.add(text);
+    // A choice already shown by Codex can legitimately appear in a later
+    // approval (e.g. select "pytest", then review a command using pytest).
+    const knownChoice = view.options?.some((option) => (option?.label ?? option) === text);
+    if (text !== undefined && !knownChoice) this.#submitted.add(text);
     if (group.kind === "userInput") group.answers.set(key, { answers: [text] });
     if (!group.ids.size) this.#release(group);
     this.#publish();
     if (group.kind === "asyncQuestion") {
-      const ack = await this.#steer(`Reply to "${view.question}": ${text}`);
+      const ack = await this.#steer(`Reply to "${view.question}": ${text}`, { opId, id });
       group.resolutions.push(ack.ok ? "steer_accepted" : ack.reason);
       if (!group.ids.size) this.#record(group, group.resolutions.find((r) => r !== "steer_accepted") ?? "steer_accepted");
       return ack;
     }
     if (group.ids.size) {
-      this.#event("staged", { id });
+      this.#event("staged", { id, opId });
       return { ok: true, status: "staged" };
     }
     const result = group.approval?.reply(allow) ?? { answers: Object.fromEntries(group.answers) };
-    return this.#write(group, id, result, allow);
+    return this.#write(group, { id, opId }, result, allow);
   }
 
   // A claimed request no longer has a pending timer. A stuck pipe must not
   // leave the turn waiting forever, even when the overall task has no timeout.
-  #write(group, id, result, allow) {
+  #write(group, operation, result, allow) {
     return new Promise((resolve) => {
       const settle = (reason) => {
         if (!this.#writing.delete(group.requestId)) return;
         clearTimeout(timer);
         this.#record(group, reason, allow);
-        this.#event(reason, { id });
+        this.#event(reason, operation);
         resolve(reason === "sent" ? { ok: true, status: "sent" } : refused("delivery-unknown"));
         if (this.active && reason === "write-failed") this.stop("stopped");
         if (this.active && reason === "write-timeout") this.stop("timeout");
@@ -263,11 +271,11 @@ export class TurnControl {
     });
   }
 
-  async #steer(text) {
+  async #steer(text, operation) {
     if (this.#steering) return refused("steer-busy");
     this.#steering = true;
     this.#submitted.add(text);
-    this.#event("steer-requested");
+    this.#event("steer-requested", operation);
     let result;
     try {
       const ack = await this.client.request("turn/steer", {
@@ -281,7 +289,7 @@ export class TurnControl {
     } finally {
       this.#steering = false;
     }
-    this.#event(result.ok ? "steer-accepted" : result.reason);
+    this.#event(result.ok ? "steer-accepted" : result.reason, operation);
     return result;
   }
 

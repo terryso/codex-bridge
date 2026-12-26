@@ -38,7 +38,7 @@ export function formatTokens(count) {
 export function describeEvent(type, data = {}) {
   switch (type) {
     case "control":
-      return [`run ${data.runId}`, data.action, data.kind, data.id].filter(Boolean).join(" · ");
+      return [`run ${data.runId}`, data.action, data.kind, data.id ?? data.opId].filter(Boolean).join(" · ");
     case "session": {
       const detail = data.planMode ? ` (read-only; approval policy ${data.approvalPolicy ?? "?"}, sandbox ${data.sandbox ?? "?"})` : "";
       return `session ${data.threadId} ${data.continued ? "resumed" : "created"} · mode ${data.effectiveMode ?? "?"}${detail} · model ${formatModel(data.model)}`;

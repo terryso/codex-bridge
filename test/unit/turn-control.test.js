@@ -121,3 +121,19 @@ test("reject secret fields, sensitive question ids, and unreviewable echoes", as
   assert.equal((await send()).pending.length, 0);
   assert.ok(!JSON.stringify(control.sanitize(record)).includes("opaque-782"));
 });
+
+test("selecting a public option keeps the subsequent command visible for review", async (t) => {
+  const { control, send, approval, writes } = ledger(t);
+  control.reverse({ id: 0, method: "item/tool/requestUserInput", params: {
+    threadId: "t", turnId: "now", itemId: "q", isBlocking: true,
+    questions: [{ id: "runner", question: "Which runner?", isSecret: false, options: [{ label: "pytest", description: "Run tests" }] }],
+  } });
+  const [question] = (await send()).pending;
+  assert.equal((await send({ command: "answer", id: question.id, text: "pytest" })).status, "sent");
+  approval(1, { command: "pytest tests" });
+  const [item] = (await send()).pending;
+  assert.equal(item.command, "pytest tests");
+  assert.equal(writes.length, 1);
+  await send({ command: "deny", id: item.id });
+  assert.deepEqual(writes.at(-1), { id: 1, result: { decision: "decline" } });
+});
