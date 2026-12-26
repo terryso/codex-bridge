@@ -86,8 +86,9 @@ const PRIVATE_KEY = /(email|token|userid|accountid)$/i;
 export function withoutAccountIdentifiers(value) {
   if (Array.isArray(value)) return value.map(withoutAccountIdentifiers);
   if (value === null || typeof value !== "object") return value;
+  if (value.isSecret === true) return { isSecret: true };
   return Object.fromEntries(
-    Object.entries(value).map(([key, inner]) => [key, PRIVATE_KEY.test(key) && typeof inner !== "boolean" ? "<redacted>" : withoutAccountIdentifiers(inner)]),
+    Object.entries(value).map(([key, inner]) => [key, (key === "answers" || PRIVATE_KEY.test(key)) && typeof inner !== "boolean" ? "<redacted>" : withoutAccountIdentifiers(inner)]),
   );
 }
 
@@ -204,7 +205,8 @@ export async function openThread(client, { cwd, threadId, mode, model, thoughtLe
     : // Threads stay on disk (measured, m7a.ndjson L8 with ephemeral false), so a later run can resume one.
       await client.request("thread/start", { cwd, ephemeral: false, ...overrides });
   const thread = answer?.thread;
-  if (!thread?.id) throw new BridgeError("Codex did not say which thread it opened", { kind: "protocol" });
+  if (typeof thread?.id !== "string" || !thread.id.trim()) throw new BridgeError("Codex did not say which thread it opened", { kind: "protocol" });
+  if (threadId && thread.id !== threadId) throw new BridgeError("Codex resumed a different thread", { kind: "protocol" });
 
   // Whether the thread is in Codex's plan mode as it was opened. A thread that planned once plans every
   // later turn, the next one in the same process and the first one after a resume in a new process alike,
@@ -538,7 +540,7 @@ export async function runTurn(
     const answer = await client.request("turn/start", request);
     turnId = answer?.turn?.id;
     if (!turnId) throw new BridgeError("Codex did not say which turn it started", { kind: "protocol" });
-    if (control && (typeof turnId !== "string" || answer.turn.status !== "inProgress")) {
+    if (control && (typeof turnId !== "string" || !turnId.trim() || answer.turn.status !== "inProgress")) {
       throw new BridgeError("No active turn for interactive control", { kind: "protocol" });
     }
     emit("turn.started", { turnId });

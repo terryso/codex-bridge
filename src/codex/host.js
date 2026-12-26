@@ -244,8 +244,9 @@ export function createHostPolicy({ permissionPolicy = "allow", onPermission, onU
     // An empty `answers` is a legal answer and the turn goes on (docs/protocol.md §4).
     "item/tool/requestUserInput": async (params, message) => {
       let response = { answers: {} };
-      let resolution = "unanswered";
-      if (onUserInput) {
+      const secret = params.questions?.some?.((question) => question?.isSecret);
+      let resolution = secret ? "unsupported" : "unanswered";
+      if (onUserInput && !secret) {
         try {
           // The hook returns the whole answer, in the protocol's shape: { answers: { <question id>: { answers: [...] } } }.
           const answered = await onUserInput({ threadId: params.threadId ?? null, questions: params.questions ?? [], isBlocking: params.isBlocking ?? null });
@@ -258,7 +259,7 @@ export function createHostPolicy({ permissionPolicy = "allow", onPermission, onU
           onEvent?.("warning", { message: `onUserInput failed: ${error.message}. The questions were left unanswered.` });
         }
       }
-      const entry = { requestId: message.id, threadId: params.threadId ?? null, kind: "userInput", toolName: "request_user_input", questions: params.questions ?? [], resolution };
+      const entry = { requestId: message.id, threadId: params.threadId ?? null, kind: "userInput", toolName: "request_user_input", questions: secret ? [] : params.questions ?? [], resolution };
       record.questions.push(entry);
       onEvent?.("question", entry);
       return response;
@@ -308,9 +309,14 @@ export function interactiveApproval({ id, method, params }, changes) {
     command: params.command ?? null, cwd: params.cwd ?? null, grantRoot: params.grantRoot,
   });
   const permissions = Object.fromEntries(Object.entries(params.permissions ?? {}).filter(([, value]) => value != null));
-  const canApprove = profile ? Object.keys(permissions).length > 0
-    : patch ? Array.isArray(changes) && changes.length > 0
-    : Boolean(request.command) && (params.availableDecisions == null || params.availableDecisions.includes?.("accept") === true);
+  const once = params.availableDecisions == null ||
+    (Array.isArray(params.availableDecisions) && params.availableDecisions.includes("accept"));
+  const canApprove = once && (profile
+    ? Object.keys(permissions).length > 0 && Object.entries(permissions).every(([key, value]) =>
+        ["network", "fileSystem"].includes(key) && typeof value === "object" && !Array.isArray(value))
+    : patch
+      ? Array.isArray(changes) && changes.length > 0 && changes.every((change) => typeof change?.path === "string")
+      : ["command", "humanCommand"].includes(request.kind) && typeof request.command === "string" && !!request.command.trim());
   return {
     view: {
       toolName: request.toolName, approvalKind: request.kind,

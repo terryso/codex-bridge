@@ -253,6 +253,7 @@ test("steer requires a matching ack before completion and never retries", async 
     const s = await status(runId, pending(0));
     const ack = await cli(["steer", runId, "-"], "note-126", mode ? "refused" : 0);
     if (!mode) assert.deepEqual([ack.ok, ack.status, ack.turnId], [true, "accepted", s.turnId]);
+    else assert.equal(ack.error.kind, { late: "delivery-unknown", reject: "steer-rejected", unsupported: "steer-unsupported", mismatch: "ack-mismatch" }[mode]);
     if (mode && mode !== "late") await cli(["stop", runId], undefined, 5);
     else await cli(["wait", runId]);
     await cli(["steer", runId], "too late", "refused");
@@ -266,6 +267,39 @@ test("secret inputs are unsupported and never recorded, even with --record-wire"
   const result = await cli(["run", "scenario:secret-input", "--interactive", "--record-wire", "--timeout", "5"]);
   assert.equal(result.questions[0].resolution, "unsupported");
   checkPrivate(result.runId, "secret-question-81293");
+  const unattended = await cli(["run", "scenario:secret-input", "--record-wire", "--timeout", "5"]);
+  checkPrivate(unattended.runId, "secret-question-81293");
+});
+
+test("unacknowledged steer stops waiting without retry and app-server exit closes control", async (t) => {
+  const { cli, start, status, frames, checkPrivate } = sandbox(t);
+  for (const mode of ["no-ack", "exit"]) {
+    const { runId } = await start("steer " + mode, "--record-wire");
+    await status(runId, (s) => s.controlActive && !!s.turnId);
+    const response = await cli(["steer", runId], "private-931", "refused");
+    assert.equal(response.error.kind, "delivery-unknown");
+    if (mode === "exit") assert.equal((await cli(["wait", runId], undefined, 1)).error.kind, "agent-exit");
+    else await cli(["stop", runId], undefined, 5);
+    assert.equal((await status(runId)).controlActive, false);
+    checkPrivate(runId, "private-931");
+  }
+  assert.equal(frames().filter((frame) => frame.method === "turn/steer").length, 2);
+});
+
+test("invalid input never reaches Codex, and a partial batch expires on its original deadline", async (t) => {
+  const { cli, start, status, frames, checkPrivate } = sandbox(t);
+  const { runId } = await start("user-input", "--interaction-timeout", "2", "--record-wire");
+  const [a, b] = (await status(runId, pending(2))).pending;
+  const args = ["answer", runId, a.id];
+  await cli([...args, "--debug", "mistaken-argv-735"], undefined, 2);
+  await cli(args, "refreshToken=credential-19", 2);
+  await cli(args, "x".repeat(8193), 2);
+  assert.equal((await cli(args, "in-memory-123")).status, "staged");
+  assert.equal((await status(runId)).pending[0].expiresAt, b.expiresAt);
+  const result = await cli(["wait", runId], undefined, 4);
+  assert.equal(result.questions[0].resolution, "timeout");
+  assert.equal(frames().some((frame) => Object.keys(frame.result?.answers ?? {}).length), false);
+  checkPrivate(runId, "mistaken-argv-735", "credential-19", "in-memory-123");
 });
 
 test("control requires explicit opt-in and never changes unattended policy", async (t) => {

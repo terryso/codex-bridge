@@ -27,7 +27,7 @@
 //   secret-input                a blocking question the host must never expose
 //   parallel [cancel]           approvals for other turns, then one approval and one question at once.
 //                               With cancel the server withdraws the question after the approval
-//   steer [reject|unsupported|mismatch|late]
+//   steer [reject|unsupported|mismatch|late|no-ack|exit]
 //                               wait for turn/steer. "late" delivers an ack after turn/completed
 //   async-question [<ms>]       an agentMessage with delivery "async" and questions, a sleep item, then the final
 //                               message (m9-userinput.ndjson). The real sleep lasted 30 s; <ms> is this one's length
@@ -1071,7 +1071,7 @@ const methods = {
     // turn is then `hang`, so there is something to interrupt when the answer comes.
     if (name === "slow-turn") await sleep(Number(ctx.arg) || 0);
     // `burst`: the answer and the frames up to the turn's first pause go out in one write below.
-    if (name === "burst") outbox = [];
+    if (name === "burst" || name === "parallel") outbox = [];
     reply(requestId, { turn });
     notify("thread/status/changed", { threadId: thread.id, status: { type: "active", activeFlags: [] } });
     notify("turn/started", { threadId: thread.id, turn: { ...turn, startedAt: ctx.startedAt } });
@@ -1098,6 +1098,8 @@ const methods = {
     }
     // The server may copy private text back in diagnostics, errors and userMessage items.
     process.stderr.write(input.text + "\n");
+    if (name === "steer" && ctx.arg === "no-ack") return;
+    if (name === "steer" && ctx.arg === "exit") process.exit(7);
     if (name === "steer" && ctx.arg === "reject") return fail(requestId, -32600, input.text, { detail: input.text });
     if (name === "steer" && ctx.arg === "mismatch") return reply(requestId, { turnId: uid("other") });
     // Send both frame orders in a single write to exercise promise/notification ordering.

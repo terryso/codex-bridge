@@ -229,6 +229,7 @@ function statusOf(store, runId) {
       runId,
     });
   }
+  if (status.runId !== runId) throw new BridgeError("Run id does not match its status record.", { kind: "bridge" });
   return status;
 }
 
@@ -437,6 +438,9 @@ async function commandStatus(argv, ctx) {
     return line ? [{ t: event.t, line: options.full ? line : preview(line, 300) }] : [];
   }).slice(-15);
   const result = store.readResult(runId);
+  if (result && status.interactive) {
+    Object.assign(status, { state: result.state, pending: [], controlActive: false });
+  }
   ctx.emit({
     ...status,
     progress,

@@ -76,3 +76,48 @@ test("an async notification expires without interrupting the turn", async (t) =>
   assert.equal((await send({ command: "answer", id: item.id, text: "late" })).ok, false);
   assert.equal((await send()).state, "running");
 });
+
+test("malformed approval options and a steer with a decision id cannot grant or consume a request", async (t) => {
+  const { approval, send, writes } = ledger(t);
+  approval(1, { availableDecisions: "acceptForSession" });
+  approval(2, { command: { text: "incomplete" } });
+  approval(3);
+  const { pending } = await send();
+  for (const item of pending.slice(0, 2)) {
+    assert.equal(item.canApprove, false);
+    assert.equal((await send({ command: "approve", id: item.id })).ok, false);
+  }
+  assert.equal((await send({ command: "steer", id: pending[2].id, text: "ignore" })).ok, false);
+  assert.deepEqual((await send()).pending, pending);
+  assert.deepEqual(writes, []);
+});
+
+test("failed and stalled writes close control and never report successful delivery", async (t) => {
+  for (const respond of [() => {}, () => { throw new Error("closed"); }, (_id, _reply, cb) => cb(new Error("closed"))]) {
+    const { approval, send, control, record } = ledger(t, 80);
+    control.client.respond = respond;
+    approval(0);
+    const [item] = (await send()).pending;
+    const ack = await send({ id: item.id, command: "deny" });
+    assert.deepEqual(ack, { ok: false, reason: "delivery-unknown" });
+    assert.equal(control.active, false);
+    assert.match(record.permissions[0].decidedBy, /^interactive:write-(failed|timeout)$/);
+  }
+});
+
+test("reject secret fields, sensitive question ids, and unreviewable echoes", async (t) => {
+  const { approval, send, control, record } = ledger(t);
+  for (const [index, key] of ["email", "refreshToken", "chatgptAccountId"].entries()) {
+    approval(index, { command: key + "=sentinel" });
+  }
+  control.reverse({ id: 4, method: "item/tool/requestUserInput", params: {
+    threadId: "t", turnId: "now", itemId: "q", questions: [{ isSecret: false, question: "What?", id: "sentinel@example.invalid" }],
+  } });
+  assert.equal((await send()).pending.length, 0);
+  assert.ok(!JSON.stringify(control.sanitize(record)).includes("sentinel"));
+  control.client.request = async () => ({ turnId: "now" });
+  assert.ok((await send({ command: "steer", text: "opaque-782" })).ok);
+  approval(5, { command: "echo opaque-782" });
+  assert.equal((await send()).pending.length, 0);
+  assert.ok(!JSON.stringify(control.sanitize(record)).includes("opaque-782"));
+});

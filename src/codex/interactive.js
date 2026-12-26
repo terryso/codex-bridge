@@ -10,7 +10,9 @@ const MAX_OPERATIONS = 4096;
 export const MAX_INPUT_BYTES = 8192;
 const validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 256;
 const refused = (reason) => ({ ok: false, reason });
-const sensitive = /(?:\b(?:bearer\s+|sk-[\w-]{8,}|gh[pousr]_\w+|(?:access[_-]?token|api[_-]?key|password|secret|authorization|token|account[_-]?id|user[_-]?id|email)["']?\s*[:=])|[\w.+-]+@[\w.-]+\.[a-z]{2,})/i;
+// The email check starts at the @ so long tool output cannot trigger quadratic
+// backtracking. These are tripwires, not a way to transport arbitrary secrets.
+const sensitive = /(?:\b(?:bearer\s+|sk-[\w-]{8,}|gh[pousr]_\w+)|(?:api[_-]?key|password|secret|authorization|token|account[_-]?id|user[_-]?id|email)["']?\s*[:=]|[\w.+-]@[\w.-]+\.[a-z]{2,})/i;
 
 export function validText(text) {
   return typeof text === "string" && Boolean(text.trim()) && !text.includes("\0")
@@ -21,11 +23,6 @@ function questionView(q) {
   return { question: q?.question ?? q?.title, header: q?.header, options: q?.options, isOther: q?.isOther };
 }
 
-function safeDetails(view) {
-  const json = JSON.stringify(view);
-  return Buffer.byteLength(json) <= MAX_DETAIL_BYTES && !sensitive.test(json);
-}
-
 export class TurnControl {
   #pending = new Map();
   #rpc = new Map();
@@ -33,6 +30,7 @@ export class TurnControl {
   #async = new Set();
   #operations = new Set();
   #submitted = new Set();
+  #writing = new Map();
   #lifetime = new AbortController();
   #steering = false;
 
@@ -67,7 +65,13 @@ export class TurnControl {
 
   // In particular, never show a partial command and then let it be approved.
   #add(group, items) {
-    if (!items.length || items.length + this.#pending.size > MAX_PENDING || !items.every(({ view }) => safeDetails(view))) return false;
+    if (!items.length || items.length + this.#pending.size > MAX_PENDING) return false;
+    for (const { key, view } of items) {
+      const detail = JSON.stringify({ key, view });
+      if (Buffer.byteLength(detail) > MAX_DETAIL_BYTES || this.redact(detail) !== detail) return false;
+      // Reserve room for the envelope too, including escaped routing ids.
+      if (Buffer.byteLength(JSON.stringify([this.threadId, this.turnId, view])) > 3700) return false;
+    }
     const until = Math.min(Date.now() + this.timeoutMs, this.deadline);
     const expiresAt = new Date(until).toISOString();
     group.ids = new Set();
@@ -124,7 +128,7 @@ export class TurnControl {
     // A duplicate id must not answer (and thereby cancel) the first RPC.
     if (this.#seen.has(id) || !(Number.isSafeInteger(id) || validId(id))) return;
     this.#seen.add(id);
-    if (!this.active || p.threadId !== this.threadId || p.turnId !== this.turnId || !validId(p.itemId)) {
+    if (!this.active || p?.threadId !== this.threadId || p.turnId !== this.turnId || !validId(p.itemId)) {
       this.#event("wrong-route");
       return this.client.respondError(id, -32600, "Request does not match the active turn");
     }
@@ -156,6 +160,7 @@ export class TurnControl {
   resolved({ threadId, requestId }) {
     if (threadId !== this.threadId) return;
     this.#seen.add(requestId);
+    this.#writing.get(requestId)?.("withdrawn");
     const group = this.#rpc.get(requestId);
     if (!group) return;
     this.#release(group);
@@ -170,6 +175,7 @@ export class TurnControl {
     const supported = Array.isArray(questions) && questions.length <= MAX_PENDING
       && questions.every((q) => typeof q?.title === "string" && !q.isSecret);
     if (supported && this.#add({ kind: "asyncQuestion", entry, resolutions: [] }, questions.map((q) => ({ view: questionView(q) })))) {
+      entry.questions = questions.map(({ title, options }) => ({ title, options }));
       entry.resolution = "pending";
     } else {
       entry.questions = [];
@@ -182,6 +188,7 @@ export class TurnControl {
     if (!this.active) return;
     this.active = false;
     this.#lifetime.abort();
+    for (const settle of this.#writing.values()) settle("cancelled");
     for (const group of new Set(Array.from(this.#pending.values(), (p) => p.group))) {
       this.#release(group);
       this.#record(group, reason);
@@ -203,7 +210,7 @@ export class TurnControl {
     if (command === "steer" || command === "answer") {
       if (!validText(text)) return refused("invalid-text");
     } else if (!["approve", "deny"].includes(command) || text !== undefined) return refused("invalid-command");
-    if (command === "steer" && id === undefined) return this.#steer(text);
+    if (command === "steer") return id === undefined ? this.#steer(text) : refused("invalid-command");
     const item = this.#pending.get(id);
     if (!item) return refused("not-pending");
     const { group, key, view } = item;
@@ -230,12 +237,30 @@ export class TurnControl {
       return { ok: true, status: "staged" };
     }
     const result = group.approval?.reply(allow) ?? { answers: Object.fromEntries(group.answers) };
-    const sent = await new Promise((resolve) => {
-      this.client.respond(group.requestId, result, (error) => resolve(!error));
+    return this.#write(group, id, result, allow);
+  }
+
+  // A claimed request no longer has a pending timer. A stuck pipe must not
+  // leave the turn waiting forever, even when the overall task has no timeout.
+  #write(group, id, result, allow) {
+    return new Promise((resolve) => {
+      const settle = (reason) => {
+        if (!this.#writing.delete(group.requestId)) return;
+        clearTimeout(timer);
+        this.#record(group, reason, allow);
+        this.#event(reason, { id });
+        resolve(reason === "sent" ? { ok: true, status: "sent" } : refused("delivery-unknown"));
+        if (this.active && reason === "write-failed") this.stop("stopped");
+        if (this.active && reason === "write-timeout") this.stop("timeout");
+      };
+      this.#writing.set(group.requestId, settle);
+      const timer = setTimeout(() => settle("write-timeout"), Math.min(5000, Math.max(1, group.until - Date.now())));
+      try {
+        this.client.respond(group.requestId, result, (error) => settle(error ? "write-failed" : "sent"));
+      } catch {
+        settle("write-failed");
+      }
     });
-    this.#record(group, sent ? "sent" : "write-failed", sent && allow);
-    this.#event(sent ? "sent" : "write-failed", { id });
-    return sent ? { ok: true, status: "sent" } : refused("delivery-unknown");
   }
 
   async #steer(text) {
@@ -251,7 +276,8 @@ export class TurnControl {
       result = ack?.turnId === this.turnId ? { ok: true, status: "accepted" } : refused("ack-mismatch");
     } catch (error) {
       // Error text and data can quote the user's input. Never forward either.
-      result = refused(error.kind === "protocol" ? "steer-rejected" : "delivery-unknown");
+      const unsupported = error.code === -32601 || (error.code === -32600 && /unknown variant .turn\/steer/.test(error.message));
+      result = refused(unsupported ? "steer-unsupported" : error.kind === "protocol" ? "steer-rejected" : "delivery-unknown");
     } finally {
       this.#steering = false;
     }
@@ -276,11 +302,15 @@ export class TurnControl {
     if (Array.isArray(value)) return value.map((item) => this.sanitize(item, key));
     if (value && typeof value === "object") {
       if (value.isSecret) return { isSecret: true };
-      if (value.type === "userMessage") return { ...value, text: "<redacted>" };
+      if (value.type === "userMessage" || (Array.isArray(value.questions) && value.questions.some((q) => q?.isSecret))) {
+        return { type: value.type, id: value.id, text: "<redacted>" };
+      }
       return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, this.sanitize(item, name)]));
     }
     if (/(?:token|email|accountId|userId|apiKey|authorization|password|secret)$/i.test(key) && typeof value === "string") return "<redacted>";
-    if (/^(?:schema|state|type|status|kind|decision|decidedBy|resolution|resultType|stopReason|action|method|direction|id|runId|turnId|threadId|sessionId)$/.test(key)) return value;
+    if (/^(?:schema|state|type|status|kind|decision|decidedBy|resolution|resultType|stopReason|action|method|direction|id|runId|turnId|threadId|sessionId)$/.test(key)) {
+      return typeof value === "string" && sensitive.test(value) ? "<redacted>" : value;
+    }
     return this.redact(value);
   }
 }
