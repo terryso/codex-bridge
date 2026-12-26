@@ -6,8 +6,8 @@
 //   • stderr carries human-readable progress; it can be ignored.
 //   • the exit code sums up the outcome (see EXIT in src/result.js).
 
-import { appendFileSync, openSync, readFileSync, realpathSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { appendFileSync, closeSync, openSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, parseTaskArgs } from "./args.js";
@@ -15,7 +15,7 @@ import { VERSION, diagnose, executeTask, fetchSessions, isDirectory, validateReq
 import { createReporter, describeEvent } from "./reporter.js";
 import { MODES } from "./codex/driver.js";
 import { BridgeError } from "./protocol.js";
-import { RunStore, bridgeHome, isProcessAlive, isRunId, processArgs, preview } from "./runs.js";
+import { RunStore, bridgeHome, isProcessAlive, isRunId, processArgs, preview, projectActivity, withActivity } from "./runs.js";
 import { EXIT, FINAL_STATES, errorDocument, exitCodeForState } from "./result.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -40,7 +40,8 @@ Usage:
   codex-bridge run [text] [options]               Run a task, wait, print the result as JSON
   codex-bridge start [text] [options]             Start a task in the background; prints {"runId": ...}
   codex-bridge wait [runId] [--timeout S]         Wait for a background task and print its result
-  codex-bridge status [runId]                     Progress so far (runId defaults to the latest run)
+  codex-bridge status [runId] [--full]            Bounded progress and result summary; --full includes the old result
+  codex-bridge verify <runId> [--timeout S] -- <program> [args...]  Run an explicit local project gate, no model
   codex-bridge log [runId] [--follow] [--tail N]   Progress as plain text
   codex-bridge stop [runId]                       Stop a running task
   codex-bridge list [--limit N]                   Recent runs, newest first
@@ -93,6 +94,24 @@ function publicResult(result) {
   if (!result) return null;
   const { transcript, ...rest } = result;
   return rest;
+}
+
+/** Status is a polling interface, not a transcript transfer. Keep full results available on demand. */
+function summaryResult(result) {
+  if (!result) return null;
+  return {
+    schema: "codex-bridge/status-result/1",
+    state: result.state, ok: result.ok, exitCode: result.exitCode,
+    resultType: result.resultType, sessionId: result.sessionId ?? null,
+    stopReason: result.stopReason ?? null, durationMs: result.durationMs ?? null,
+    response: preview(result.response, 500),
+    toolCallCount: result.toolCalls?.length ?? 0,
+    failedToolCallCount: (result.toolCalls ?? []).filter((call) => call.status !== "completed").length,
+    fileChangeCount: result.fileChanges?.length ?? 0,
+    deniedPermissionCount: (result.permissions ?? []).filter((permission) => permission.decision === "deny").length,
+    warningCount: result.warnings?.length ?? 0,
+    error: result.error ? { kind: result.error.kind ?? null, code: result.error.code ?? null, message: preview(result.error.message, 500) } : null,
+  };
 }
 
 function clock(iso) {
@@ -378,25 +397,85 @@ async function commandWait(argv, ctx) {
 }
 
 async function commandStatus(argv, ctx) {
-  const { positionals } = parseArgs(argv, { command: "status" });
+  const { options, positionals } = parseArgs(argv, { flagOptions: { "--full": "full" }, command: "status" });
   const store = storeFor(ctx.env);
   const runId = resolveRun(store, positionals[0]);
   if (!runId) return notFound(ctx, positionals[0]);
-  const status = statusOf(store, runId);
-  const progress = store
-    .readEvents(runId)
-    .flatMap((event) => {
-      const line = describeEvent(event.type, event);
-      return line ? [{ t: event.t, line }] : [];
-    })
-    .slice(-15);
+  const events = store.readEvents(runId);
+  // Replay the append-only log as well: a crash just after an append cannot lose a session id.
+  const status = withActivity(statusOf(store, runId), projectActivity(events));
+  const progress = events.flatMap((event) => {
+    const line = describeEvent(event.type, event);
+    return line ? [{ t: event.t, line: options.full ? line : preview(line, 300) }] : [];
+  }).slice(-15);
+  const result = store.readResult(runId);
   ctx.emit({
     ...status,
     alive: ownerAlive(status),
     progress,
-    result: publicResult(store.readResult(runId)),
+    result: options.full ? publicResult(result) : summaryResult(result),
+    projectVerification: store.readVerification(runId),
   });
   return 0;
+}
+
+/** Independent, caller-selected verification. Never run text supplied by the model as a command. */
+async function commandVerify(argv, ctx) {
+  const separator = argv.indexOf("--");
+  if (separator < 0 || separator === argv.length - 1) {
+    throw new BridgeError("verify requires a run id followed by -- and an explicit program with arguments.", { kind: "usage" });
+  }
+  const { options, positionals } = parseArgs(argv.slice(0, separator), { valueOptions: { "--timeout": "timeout" }, command: "verify" });
+  if (positionals.length !== 1) throw new BridgeError("verify requires exactly one run id.", { kind: "usage" });
+  const timeoutMs = parseSeconds(options.timeout, "--timeout");
+  const command = argv.slice(separator + 1);
+  const store = storeFor(ctx.env);
+  const runId = resolveRun(store, positionals[0]);
+  if (!runId) return notFound(ctx, positionals[0]);
+  const result = store.readResult(runId);
+  const status = statusOf(store, runId);
+  if (!result || result.state !== "completed" || ownerAlive(status)) {
+    throw new BridgeError("verify needs a completed model turn and an exited worker. Wait for it first.", { kind: "usage", runId });
+  }
+  const cwd = store.readRequest(runId)?.cwd;
+  if (typeof cwd !== "string" || !isDirectory(cwd)) throw new BridgeError("The run workspace is missing.", { kind: "usage", runId });
+  const lock = store.path(runId, "verification.lock");
+  let lockFd;
+  try {
+    lockFd = openSync(lock, "wx", 0o600);
+  } catch (error) {
+    if (error.code === "EEXIST") throw new BridgeError("Verification is already running or was interrupted; inspect its record before clearing the lock.", { kind: "bridge", runId });
+    throw error;
+  }
+  const startedAt = new Date().toISOString();
+  const log = store.path(runId, `verification-${Date.now()}-${process.pid}.log`);
+  let fd;
+  let verification = { state: "running", command, cwd, startedAt, log };
+  try {
+    fd = openSync(log, "wx", 0o600);
+    store.writeVerification(runId, verification);
+    // The caller explicitly supplies argv, unlike the model's shell calls. No shell interpolation,
+    // no implicit retries, no model execution; output goes only to an owner-private log.
+    const done = spawnSync(command[0], command.slice(1), {
+      cwd, env: ctx.env, shell: false, stdio: ["ignore", fd, fd],
+      ...(timeoutMs > 0 ? { timeout: timeoutMs, killSignal: "SIGKILL" } : {}),
+    });
+    verification = {
+      ...verification,
+      state: done.status === 0 && !done.error ? "passed" : "failed",
+      exitCode: done.status ?? null,
+      signal: done.signal ?? null,
+      error: done.error?.code ?? null,
+      finishedAt: new Date().toISOString(),
+    };
+    store.writeVerification(runId, verification);
+    ctx.emit({ runId, modelOutcome: summaryResult(result), projectVerification: verification });
+    return verification.state === "passed" ? EXIT.completed : EXIT.taskFailed;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    closeSync(lockFd);
+    unlinkSync(lock);
+  }
 }
 
 async function commandLog(argv, ctx) {
@@ -538,6 +617,7 @@ const COMMANDS = {
   start: commandStart,
   wait: commandWait,
   status: commandStatus,
+  verify: commandVerify,
   log: commandLog,
   stop: commandStop,
   list: commandList,

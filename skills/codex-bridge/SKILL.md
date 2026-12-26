@@ -45,7 +45,8 @@ Write the task the way you would for a capable engineer who cannot ask questions
 - Then the JSON: `ok`, `state`, `response` (the agent's final reply), `toolCalls`, `fileChanges`, `sessionId`, `effectiveMode`, `usage`, `warnings`.
 - **Exit code 0 does not mean the job got done.** A refused approval or an unanswered question does not change it. Check `warnings`, and check `toolCalls` and `fileChanges` against what the task asked for instead of trusting the wording of `response`. `permissions[]` lists each approval request and who decided it.
 - On `4` or `5`, `response` can be empty or stop in the middle. Read it and `toolCalls` anyway: they hold what had arrived by then.
-- `show <runId>` prints the full transcript with every tool input and output.
+- `status <runId>` polls a bounded summary and observed child-agent metadata. Use `status <runId> --full` for the previous full result, or `show <runId>` for the transcript with every tool input and output.
+- `projectVerification.state` in status is independent of model success and defaults to `not_run`. When authorized to run a trusted, explicitly chosen local test command, use `verify <runId> -- npm test` after the turn ends; it records the actual command outcome separately, without another model call. Never run a model-generated command automatically.
 - **Questions are in `questions[]`.** The bridge answers `request_user_input` with an empty answer and leaves an asynchronous question alone, and the agent goes on with its own judgment. Measured once on Codex 0.177.1: asked to put its questions to the user, the model sent a message with questions instead, slept 30 s, then continued. When you know the answers, run once more with `--session <sessionId>` and give them in the task text.
 
 ## Things that will surprise you
@@ -62,7 +63,7 @@ Write the task the way you would for a capable engineer who cannot ask questions
 - **Every turn spends the user's ChatGPT quota.** A simple turn (create a file and run it) used 67,630 tokens on Codex 0.171.0, in the one measured turn. Do not poll with extra runs; use `status` and `log --follow`. When the quota is used up, the task fails with exit code 1 and `error.code` `usageLimitExceeded` (read from Codex's source, not measured). The bridge reads no quota, so it cannot say when to try again.
 - **Threads stay in the user's Codex.** Every task leaves a thread there, and `$B sessions` lists them. Whether the desktop app shows threads that another process started is not confirmed.
 - **The default model can make every turn fail on an old binary.** Measured on 0.171.0: the binary completed the handshake but did not know the configured default model, and the turn failed with `modelNotFound`. `$B doctor` finds this without spending tokens, so run it once on a machine you have not used before.
-- **Subagents are not followed.** The bridge listens to the task's thread alone. Whether a turn that started subagents waits for them was not confirmed, and `subagentUsage` is always `null`.
+- **Subagents are not followed.** The bridge exposes last observed parent-thread activity and metadata-only role/nickname when available, but listens to the task's thread alone. Whether a turn that started subagents waits for them was not confirmed, and `subagentUsage` is always `null`.
 
 ## When something fails
 

@@ -956,6 +956,11 @@ const methods = {
     reply(requestId, { ...threadAnswer(thread), initialTurnsPage: null, turnsBackwardsCursor: null, itemsBackwardsCursor: null });
   },
 
+  async "thread/read"({ id: requestId, params }) {
+    if (params.includeTurns !== false) return fail(requestId, -32602, "metadata only");
+    reply(requestId, { thread: { id: params.threadId, agentRole: "reviewer", agentNickname: "TestReviewer", parentThreadId: null } });
+  },
+
   async "thread/list"({ id: requestId, params }) {
     // Newest first, as the real server's default order is (docs/protocol.md §9): own threads, then the listed ones.
     const matching = [...listedThreads(), ...[...threads.values()].map(threadView)].reverse().filter((thread) => !params.cwd || thread.cwd === params.cwd);

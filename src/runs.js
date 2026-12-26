@@ -34,6 +34,8 @@ export const RUN_FILES = {
   result: "result.json",
   log: "worker.log",
   wire: "wire.ndjson",
+  activity: "activity.json",
+  verification: "verification.json",
 };
 
 const RETENTION_DAYS_DEFAULT = 14;
@@ -170,7 +172,9 @@ export class RunStore {
   }
 
   updateStatus(runId, patch) {
-    const current = this.readStatus(runId);
+    // Lifecycle writes may come from both the launcher and worker. Do not copy the worker-only
+    // activity checkpoint back into this file.
+    const current = readJson(this.path(runId, RUN_FILES.status));
     if (!current) return null;
     const next = { ...current, ...patch, updatedAt: this.now().toISOString() };
     writeJsonAtomic(this.path(runId, RUN_FILES.status), next);
@@ -180,6 +184,9 @@ export class RunStore {
   appendEvents(runId, events) {
     if (!events.length) return;
     appendFileSync(this.path(runId, RUN_FILES.events), events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+    // Only the run owner writes this checkpoint. A concurrent launcher pid write cannot erase it.
+    const activity = projectActivity(events, readJson(this.path(runId, RUN_FILES.activity)));
+    writeJsonAtomic(this.path(runId, RUN_FILES.activity), activity);
   }
 
   appendLog(runId, text) {
@@ -196,7 +203,20 @@ export class RunStore {
   }
 
   readStatus(runId) {
-    return readJson(this.path(runId, RUN_FILES.status));
+    const status = readJson(this.path(runId, RUN_FILES.status));
+    if (!status || typeof status !== "object" || Array.isArray(status)) return status;
+    // Old runs and a worker dying between the append and the checkpoint still have the event log.
+    const saved = readJson(this.path(runId, RUN_FILES.activity));
+    const activity = saved?.sessionId || status.sessionId ? (saved ?? projectActivity(this.readEvents(runId))) : projectActivity(this.readEvents(runId));
+    return withActivity(status, activity);
+  }
+
+  readVerification(runId) {
+    return readJson(this.path(runId, RUN_FILES.verification)) ?? { state: "not_run" };
+  }
+
+  writeVerification(runId, verification) {
+    writeJsonAtomic(this.path(runId, RUN_FILES.verification), verification);
   }
 
   readResult(runId) {
@@ -249,6 +269,7 @@ export class RunStore {
           promptPreview: status.promptPreview ?? preview(request.text),
           createdAt: status.createdAt ?? null,
           finishedAt: status.finishedAt ?? null,
+          lastActivityAt: status.lastActivityAt ?? null,
           hasResult: Boolean(this.readResult(runId)),
         };
       })
@@ -282,4 +303,43 @@ export class RunStore {
 export function preview(text, max = 120) {
   const flat = String(text ?? "").replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/** A read-only projection of curated, actually observed events, not a heartbeat or a guess. */
+export function projectActivity(events, previous = null) {
+  const activity = { sessionId: null, turnId: null, lastActivityAt: null, subagents: [], ...previous };
+  const agents = new Map((activity.subagents ?? []).map((agent) => [agent.threadId, agent]));
+  for (const event of events) {
+    if (!event || typeof event !== "object") continue;
+    if (typeof event.t === "string" && Number.isFinite(Date.parse(event.t))) activity.lastActivityAt = event.t;
+    if (event.type === "session" && typeof event.threadId === "string") activity.sessionId = event.threadId;
+    if (event.type === "turn.started" && typeof event.turnId === "string") activity.turnId = event.turnId;
+    if (event.type !== "subagent") continue;
+    if (typeof event.threadId !== "string") continue;
+    const old = agents.get(event.threadId) ?? { threadId: event.threadId, role: null, nickname: null, state: null };
+    const next = { ...old };
+    // Do not replace known metadata with null when a later event contains only a state.
+    for (const key of ["parentThreadId", "path", "role", "nickname", "model", "reasoningEffort", "state", "activityKind"]) {
+      if (typeof event[key] === "string") next[key] = event[key].slice(0, 160);
+    }
+    next.lastActivityAt = event.t ?? old.lastActivityAt ?? null;
+    agents.delete(event.threadId);
+    agents.set(event.threadId, next);
+    // Bound the polling document even when a task starts many agents. Full events stay on disk.
+    if (agents.size > 50) agents.delete(agents.keys().next().value);
+  }
+  activity.subagents = [...agents.values()];
+  return activity;
+}
+
+export function withActivity(status, activity) {
+  const lastActivityAt = activity.lastActivityAt ?? null;
+  return {
+    ...status,
+    sessionId: activity.sessionId ?? status.sessionId ?? null,
+    turnId: activity.turnId ?? null,
+    lastActivityAt,
+    updatedAt: Date.parse(lastActivityAt) > Date.parse(status.updatedAt) ? lastActivityAt : status.updatedAt,
+    subagents: activity.subagents ?? [],
+  };
 }

@@ -368,6 +368,44 @@ export async function runTurn(
     if (call) emit(type, toolEvent(call, { started }));
   };
 
+  // Parent-thread observations are authoritative for agent activity, but the actual role
+  // and nickname live on Thread, not ThreadItem (generated schema, Codex 0.177.4).
+  // Read only the metadata of a child the parent reported, never its conversation.
+  const childReads = new Map();
+  const readChildMetadata = (id) => {
+    if (childReads.has(id) || childReads.size >= 50 || id === threadId) return;
+    const pending = client.request("thread/read", { threadId: id, includeTurns: false }, { timeoutMs: 1000 })
+      .then(({ thread }) => {
+        if (thread?.id !== id) return;
+        emit("subagent", { threadId: id, parentThreadId: thread.parentThreadId,
+          role: thread.agentRole, nickname: thread.agentNickname });
+      })
+      .catch(() => { /* Older servers/ephemeral children can have no readable metadata. Unknown stays unknown. */ });
+    childReads.set(id, pending);
+  };
+  const emitSubagents = (item, finished) => {
+    if (item?.type === "subAgentActivity" && typeof item.agentThreadId === "string") {
+      const state = item.kind === "started" ? "running" : item.kind === "interacted" ? undefined : item.kind;
+      emit("subagent", {
+        threadId: item.agentThreadId, parentThreadId: threadId,
+        path: item.agentPath, state, model: item.model, reasoningEffort: item.reasoningEffort,
+        activityKind: item.kind,
+      });
+      if (finished) readChildMetadata(item.agentThreadId);
+    }
+    if (item?.type === "collabAgentToolCall") {
+      for (const id of item.receiverThreadIds ?? []) {
+        if (typeof id !== "string") continue;
+        const agent = item.agentsStates?.[id];
+        emit("subagent", {
+          threadId: id, parentThreadId: item.senderThreadId ?? threadId,
+          state: agent?.status, model: item.model, reasoningEffort: item.reasoningEffort,
+        });
+        if (finished) readChildMetadata(id);
+      }
+    }
+  };
+
   const handle = (method, params = {}) => {
     // Nothing that belongs to another turn or thread counts. Right after a resumed thread's turn/start a
     // usage update for the previous turn arrives, before the new turn's id is known (m7b.ndjson L27-L30),
@@ -380,10 +418,12 @@ export async function runTurn(
     switch (method) {
       case "item/started":
         tracker.start(item);
+        if (item?.type === "collabAgentToolCall") emitSubagents(item, false);
         emitTool("tool.start", item, true);
         return;
       case "item/completed":
         tracker.complete(item);
+        emitSubagents(item, true);
         // An async question is an agentMessage with questions (m9-userinput.ndjson L93-L94). Nobody answers it.
         if (item?.type === "agentMessage" && item.questions != null) {
           const entry = asyncQuestionEntry(item, threadId);
@@ -481,6 +521,8 @@ export async function runTurn(
     const outcome = await ended;
     if (outcome.type === "exit") throw BridgeError.fromExit(outcome.exit, "Codex agent exited before the turn ended");
 
+    // Metadata requests never hold the turn open for more than the short RPC deadline.
+    await Promise.allSettled(childReads.values());
     const { toolCalls, transcript, response } = tracker.finish();
     // Items still running were closed by the interrupt. Their end is reported like every other's.
     for (const call of toolCalls) if (call.status === "interrupted") emit("tool.end", toolEvent(call));

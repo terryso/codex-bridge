@@ -504,7 +504,7 @@ plan 模式的一轮，交出的计划就是 `response`：
 
 `state` 是 `starting` 或 `running`，后台进程可能已经改过它。`promptPreview` 是任务文本压成一行后的前 120 个字符。
 
-`status` 是 `status.json` 的内容，加上三个字段：`alive` 说跑这次任务的进程还在不在，`progress` 是最近 15 行进度，每项是 `{ t, line }`，`result` 是结束后的结果，没有 `transcript`，没结束时是 `null`：
+`status` 合并生命周期文件及独立事件活动记录；`alive` 表示运行进程是否还在，`progress` 是最近 15 行进度，每项是 `{ t, line }`，默认每行截断。已结束的 `result` 是摘要（`codex-bridge/status-result/1`），包含执行结果、计数及短回复，没结束时为 `null`；`status --full` 仍附带旧版完整结果（不含 `transcript`）。`projectVerification` 独立于模型结果，未运行用户指定门禁时为 `{ state: "not_run" }`：
 
 ```json
 {
@@ -529,11 +529,13 @@ plan 模式的一轮，交出的计划就是 `response`：
 }
 ```
 
-`status.json` 里的 `sessionId` 到运行结束才有值，是结果里的 `sessionId`，续接线程时也是这样。`start` 打印的文档里，它是请求给的那个 id，新线程是 `null`。
+`sessionId` 在收到 session 事件后即可从 `status` 读取；`turnId` 在收到 turn.started 后更新。`lastActivityAt` 是最新已记录事件时间，不是心跳；`subagents` 是父线程事件及短时限的 metadata-only thread/read 观测，最多保留最近观测的 50 个，未知角色不猜测。活动记录独立于生命周期状态，worker 崩溃时可从事件日志恢复。`start` 打印的文档里，sessionId 是请求给的那个 id，新线程为 null。
+
+`verify <runId> -- npm test` 只在模型轮次完成且 worker 退出后执行调用者指定的程序；将独立结果、命令、时间、退出码和日志路径记录在独立文件，原 result.json 不变。通过只说明这次命令退出成功；验证未执行、失败或中断不得视为通过。并发验证会拒绝；中断留下的锁需人工核实进程已停止后再移除。
 
 | 命令 | 文档 |
 |---|---|
-| `list` | `{ "runs": [ … ], "total": N }`。每一项是 `runId`、`state`、`sessionId`、`cwd`、`mode`、`promptPreview`、`createdAt`、`finishedAt`、`hasResult`。新的在前 |
+| `list` | `{ "runs": [ … ], "total": N }`。每一项是 `runId`、`state`、`sessionId`、`cwd`、`mode`、`promptPreview`、`createdAt`、`finishedAt`、`lastActivityAt`、`hasResult`。新的在前 |
 | `show` | 运行结束时是 `result.json` 本身，含 `transcript`。没结束时与 `status` 的文档相同 |
 | `sessions` | `{ "sessions": [ … ], "total": N }`。每一项是 `sessionId`、`title`、`cwd`、`createdAt`、`updatedAt`、`model`、`modelProvider`、`originator`、`source`、`status`。时间是 Unix 秒，新的在前 |
 | `doctor` | `ok`、`bridge`、`environment`、`probe`、`problems`，见 [troubleshooting.md](troubleshooting.md) 的"`doctor` 的报告"一节 |

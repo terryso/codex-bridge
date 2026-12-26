@@ -107,7 +107,8 @@ Rules for an agent:
 | `run [text] [options]` | Runs a task, waits for the end, and prints the result |
 | `start [text] [options]` | Runs a task in the background and returns `runId` at once, with the commands that come next |
 | `wait [runId] [--timeout S]` | Waits for a background task and prints the result. Without a runId it takes the latest run |
-| `status [runId]` | The current state and the last 15 progress lines. A finished run includes its result |
+| `status [runId] [--full]` | Current state, last 15 progress lines, observed subagents and bounded result; use `--full` for the old full result |
+| `verify <runId> [--timeout S] -- <program> [args...]` | Execute a caller-specified project gate in the finished run workspace without a model; record its independent outcome |
 | `log [runId] [--follow] [--tail N]` | Shows progress as plain text. `--follow` keeps following until the run ends |
 | `stop [runId]` | Stops the task. If the task ended before `stop` arrived, `stop` prints the task's own result and does not relabel it as "stopped". When the process that ran the task is already gone, `stop` signals no process, not even one that has taken over its pid |
 | `list [--limit N]` | Recent runs, newest first |
@@ -145,6 +146,10 @@ EOF
 ```
 
 When the task text is not quoted and has an option in the middle, what happens depends on the option. An option with a value takes the word after it as that value: `run fix the --thought-level handling` runs the task `fix the` with the level `handling`, exit code `0`. When words follow an option that takes no value (`run fix the --quiet flag`), the command refuses to run: it cannot tell whether those words are text or options, and shortening the text without a word would run a different task. When the text has a word that starts with `--`, pass the text as one quoted argument, use `--file`, or put the options before the text.
+
+By default, `status` has a bounded `result` with the execution outcome, error and counts instead of the old tool output; scripts needing the old shape should use `status --full`, `wait` or `show`. This is separate from `--compact`, which changes JSON formatting. `sessionId`, `lastActivityAt` and `subagents` come from observed events, not complete live child state or a heartbeat. No recent activity does not mean a hang.
+
+A normally completed model turn does not prove the project passed verification. The `projectVerification.state` in `status` is initially `not_run`; explicitly invoke `verify <runId> -- npm test` to record an independent `passed` or `failed` outcome. `verify` executes only the caller-specified program and arguments, without shell interpolation or automatically running model-generated commands. It runs with caller permissions: use only a trusted project and command, and do not pass secrets. The verification log is stored separately from the original model result, and proves only the exit outcome of that command, not other checks.
 
 ### Exit codes
 
@@ -310,7 +315,7 @@ Do not continue a thread that is running in the desktop app. The source gives no
 
 ### Subagents
 
-Codex can start subagents. The bridge listens to the task's thread alone, so `subagentUsage` is always `null` and `toolCalls[].agentType` is always `null`. The items that belong to a subagent (`collabAgentToolCall`, `subAgentActivity`) are listed in `toolCalls[]` as tool calls. Whether a turn that started subagents waits for them to finish was not confirmed. The bridge waits for the turn and nothing else.
+Codex can start subagents. The bridge exposes observed agent activity from parent-thread collaboration items, and a short, metadata-only `thread/read` for role and nickname (generated local protocol schema; not measured in a real model turn). Missing metadata stays unknown; it does not read child conversations or infer identity. The bridge listens to the task's thread alone, so `subagentUsage` is always `null` and `toolCalls[].agentType` is always `null`. The items that belong to a subagent (`collabAgentToolCall`, `subAgentActivity`) are listed in `toolCalls[]` as tool calls. Whether a turn that started subagents waits for them to finish was not confirmed. The bridge waits for the turn and nothing else.
 
 ## Configuration
 

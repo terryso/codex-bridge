@@ -10,7 +10,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -402,8 +402,8 @@ test("list is newest first, with --limit, and leaves out what is not a run", (t)
   const all = json(bridge(box, ["list", "--compact"]));
   assert.deepEqual(all, {
     runs: [
-      { runId: newer.runId, state: "completed", sessionId: "th_9", cwd: "/b", mode: "plan", promptPreview: "newer", createdAt: all.runs[0].createdAt, finishedAt: all.runs[0].finishedAt, hasResult: true },
-      { runId: older.runId, state: "starting", sessionId: null, cwd: "/a", mode: null, promptPreview: "older", createdAt: all.runs[1].createdAt, finishedAt: null, hasResult: false },
+      { runId: newer.runId, state: "completed", sessionId: "th_9", cwd: "/b", mode: "plan", promptPreview: "newer", createdAt: all.runs[0].createdAt, finishedAt: all.runs[0].finishedAt, lastActivityAt: null, hasResult: true },
+      { runId: older.runId, state: "starting", sessionId: null, cwd: "/a", mode: null, promptPreview: "older", createdAt: all.runs[1].createdAt, finishedAt: null, lastActivityAt: null, hasResult: false },
     ],
     total: 2,
   });
@@ -474,6 +474,10 @@ test("start returns at once with the run id; wait prints the result and ends wit
   assert.equal(json(bridge(box, ["wait", "--compact"])).runId, run.runId);
   const status = json(bridge(box, ["status", "--compact"]));
   assert.deepEqual([status.runId, status.state, status.alive, status.result.response, status.progress.length], [run.runId, "completed", false, printed.response, status.progress.length]);
+  assert.equal(status.result.schema, "codex-bridge/status-result/1");
+  assert.equal(status.result.toolCalls, undefined);
+  assert.deepEqual(json(bridge(box, ["status", run.runId, "--full", "--compact"])).result, printed);
+  assert.deepEqual(status.projectVerification, { state: "not_run" });
   assert.ok(status.progress.length > 0 && status.progress.length <= 15);
   assert.equal(json(bridge(box, ["show", "--compact"])).transcript.length, transcript.length);
   const log = bridge(box, ["log", "--compact"]);
@@ -964,4 +968,72 @@ test("doctor checks the environment, then the app-server and the account, and ex
   assert.deepEqual([out.ok, out.probe.account.authMode, out.problems.length], [false, null, 1]);
   assert.match(out.problems[0].message, /no account signed in/);
   assert.match(out.problems[0].fix, /Sign in to Codex once/);
+});
+
+test("status is bounded by counts instead of full tool outputs and preserves --full", (t) => {
+  const box = sandbox(t);
+  const run = box.store.create({ cwd: box.ws, text: "synthetic" });
+  const large = { schema: "codex-bridge/run-result/1", state: "completed", ok: true, exitCode: 0,
+    response: "R".repeat(100000), toolCalls: [{ status: "error", output: "T".repeat(200000) }],
+    warnings: ["blocked"], permissions: [{ decision: "deny" }], fileChanges: [] };
+  box.store.writeResult(run.runId, large);
+  box.store.updateStatus(run.runId, { state: "completed" });
+  box.store.appendEvents(run.runId, [{ type: "warning", t: new Date().toISOString(), message: "W".repeat(10000) }]);
+  const compact = bridge(box, ["status", run.runId]);
+  assert.equal(compact.status, 0);
+  assert.ok(compact.stdout.length < 5000);
+  assert.equal(json(compact).result.failedToolCallCount, 1);
+  assert.equal(json(compact).result.deniedPermissionCount, 1);
+  assert.deepEqual(json(bridge(box, ["status", run.runId, "--full"])).result, large);
+});
+
+test("project gate is independent of turn success and never implicitly executes model text", (t) => {
+  const box = sandbox(t);
+  const run = box.store.create({ cwd: box.ws, text: "synthetic" });
+  const result = { state: "completed", ok: true, exitCode: 0, response: "tests pass" };
+  box.store.writeResult(run.runId, result);
+  box.store.updateStatus(run.runId, { state: "completed" });
+  const gate = (script) => bridge(box, ["verify", run.runId, "--", process.execPath, "-e", script]);
+  const initial = json(bridge(box, ["status", run.runId]));
+  assert.equal(initial.projectVerification.state, "not_run");
+  const failed = gate("console.log('failure evidence'); process.exit(3)");
+  assert.equal(failed.status, 1);
+  assert.equal(json(failed).modelOutcome.ok, true);
+  assert.equal(json(failed).projectVerification.state, "failed");
+  assert.equal(json(failed).projectVerification.exitCode, 3);
+  assert.match(readFileSync(json(failed).projectVerification.log, "utf8"), /failure evidence/);
+  const passed = gate("console.log(process.cwd())");
+  assert.equal(passed.status, 0);
+  assert.equal(json(passed).projectVerification.state, "passed");
+  assert.equal(readFileSync(json(passed).projectVerification.log, "utf8").trim(), realpathSync(box.ws));
+  assert.equal(json(bridge(box, ["status", run.runId])).projectVerification.state, "passed");
+  assert.deepEqual(box.store.readResult(run.runId), result);
+  assert.equal(existsSync(box.pidFile), false, "no app-server was started");
+});
+
+test("worker session survives interruption and missing checkpoint", async (t) => {
+  const box = sandbox(t);
+  const run = await startedRun(box, ["scenario:hang", "--cwd", box.ws]);
+  await until(() => box.store.readEvents(run.runId).some(e => e.type === "turn.started"), "turn started");
+  const live = json(bridge(box, ["status", run.runId]));
+  assert.equal(live.alive, true);
+  assert.ok(live.sessionId);
+  assert.ok(live.turnId);
+  assert.ok(live.lastActivityAt);
+  process.kill(run.pid, "SIGKILL");
+  await until(() => !isProcessAlive(run.pid), "worker killed");
+  rmSync(box.store.path(run.runId, "activity.json"), { force: true });
+  const lost = json(bridge(box, ["status", run.runId]));
+  assert.equal(lost.alive, false);
+  assert.equal(lost.sessionId, live.sessionId);
+});
+
+test("status preserves observed child role and never equates spawn success with child completion", (t) => {
+  const box = sandbox(t);
+  const result = json(bridge(box, ["run", "scenario:tools", "--cwd", box.ws, "--quiet"]));
+  const status = json(bridge(box, ["status", result.runId]));
+  assert.ok(status.subagents.length >= 2);
+  assert.ok(status.subagents.some((agent) => agent.role === "reviewer" && agent.nickname === "TestReviewer"));
+  assert.ok(status.subagents.some((agent) => agent.state === "running"));
+  assert.ok(!status.subagents.some((agent) => agent.state === "completed"));
 });

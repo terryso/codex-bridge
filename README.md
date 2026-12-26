@@ -107,7 +107,8 @@ codex-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `run [text] [选项]` | 跑一个任务，等它结束，打印结果 |
 | `start [text] [选项]` | 在后台跑一个任务，立即返回 `runId` 和接下来几条命令 |
 | `wait [runId] [--timeout S]` | 等后台任务结束并打印结果。省略 runId 表示最近一次 |
-| `status [runId]` | 当前状态和最近 15 行进度。已结束的运行附带结果 |
+| `status [runId] [--full]` | 当前状态、最近 15 行进度、子代理观测以及精简结果；旧版完整结果用 `--full` |
+| `verify <runId> [--timeout S] -- <program> [args...]` | 在已完成运行的工作目录执行调用者明确指定的项目验证命令，不调用模型；独立记录验证结果 |
 | `log [runId] [--follow] [--tail N]` | 以纯文本看进度。`--follow` 跟到运行结束 |
 | `stop [runId]` | 中止任务。任务在 `stop` 到达前已经结束的话，`stop` 直接打印任务自己的结果，不会把结果改成"已中止"。跑这次任务的进程已经不在时，`stop` 不向任何进程发信号，即使它的 pid 已被别的进程占用 |
 | `list [--limit N]` | 最近的运行记录，新的在前 |
@@ -145,6 +146,10 @@ EOF
 ```
 
 任务文本不加引号、中间夹着选项时，结果取决于选项带不带值。带值的选项把它后面那个词当成自己的值：`run fix the --thought-level handling` 跑的任务是 `fix the`，档位是 `handling`，退出码 `0`。不带值的选项后面还有词时（`run fix the --quiet flag`），命令拒绝执行，因为分不清那些词是文本还是选项，悄悄删短又会跑出另一个任务。文本里有 `--` 开头的词时，把它作为一个带引号的参数，用 `--file`，或者把选项放在文本前面。
+
+默认 `status` 的 `result` 为有界摘要，包含执行结果及错误和计数，而不是原来的工具输出；依赖旧结构的脚本改用 `status --full`、`wait` 或 `show`。精简模式与控制 JSON 格式的 `--compact` 独立。`sessionId`、`lastActivityAt`、`subagents` 来自已观测的事件，不代表子代理的完整实时状态或心跳。没有新活动不等于卡死。
+
+模型正常结束不证明项目验证成功。`status` 的 `projectVerification.state` 初始为 `not_run`，可以显式调用 `verify <runId> -- npm test` 记录独立的 `passed` 或 `failed` 结果。`verify` 仅执行调用者指定的程序和参数，无 shell 拼接，不自动采用模型生成的命令；它在调用者权限下运行，只应用于你信任的项目及命令，不要传入密钥。验证日志与原始模型结果独立保存，验证只说明那次命令的退出结果，不证明其他检验已完成。
 
 ### 退出码
 
@@ -310,7 +315,7 @@ EOF
 
 ### 子代理
 
-Codex 可以派子代理。桥接只听任务所在的线程，所以 `subagentUsage` 恒为 `null`，`toolCalls[].agentType` 恒为 `null`。与子代理有关的条目（`collabAgentToolCall`、`subAgentActivity`）作为工具调用列在 `toolCalls[]` 里。一轮起了子代理时，是否等它们结束这一轮才结束，没有确认。桥接等的是这一轮，没有别的。
+Codex 可以派子代理。桥接从父线程的协作条目提取子代理活动状态，并用只读、短时限的 `thread/read` 获取已观测子代理的角色和昵称（协议字段依据本机生成的 schema，真实模型任务未实测）；不可用时为未知，不读取子代理对话或推断身份。桥接只听任务所在的线程，所以 `subagentUsage` 恒为 `null`，`toolCalls[].agentType` 恒为 `null`。与子代理有关的条目（`collabAgentToolCall`、`subAgentActivity`）作为工具调用列在 `toolCalls[]` 里。一轮起了子代理时，是否等它们结束这一轮才结束，没有确认。桥接等的是这一轮，没有别的。
 
 ## 配置
 

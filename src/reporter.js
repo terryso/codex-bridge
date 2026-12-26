@@ -10,6 +10,7 @@ const TEXT_FLUSH_MS = 500;
 // notifications, telemetry, …) is dropped so the file stays a readable progress log.
 const PERSISTED_TYPES = new Set([
   "session",
+  "subagent",
   "turn.started",
   "tool.start",
   "tool.end",
@@ -39,6 +40,8 @@ export function describeEvent(type, data = {}) {
       const detail = data.planMode ? ` (read-only; approval policy ${data.approvalPolicy ?? "?"}, sandbox ${data.sandbox ?? "?"})` : "";
       return `session ${data.threadId} ${data.continued ? "resumed" : "created"} · mode ${data.effectiveMode ?? "?"}${detail} · model ${formatModel(data.model)}`;
     }
+    case "subagent":
+      return `subagent ${data.path ?? data.threadId} · ${data.role ?? "role unknown"} · ${data.state ?? "observed"}`;
     case "tool.start":
       // A title that only repeats the tool name is left out.
       return `▶ ${data.tool}${data.title && data.title !== data.tool ? `: ${data.title}` : ""}`;
