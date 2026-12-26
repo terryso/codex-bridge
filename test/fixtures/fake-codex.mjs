@@ -277,8 +277,8 @@ const threadAnswer = (thread) => ({
 
 // A thread is written down as it runs: at its start, at each resume with what the resume named, and after
 // each of its turns.
-const persistedFields = ({ id, cwd, preview, name, model, reasoningEffort, approvalPolicy, approvalsReviewer, sandbox, collaborationMode, lastTurnId, tokens, createdAt, updatedAt }) => ({
-  id, cwd, preview, name, model, reasoningEffort, approvalPolicy, approvalsReviewer, sandbox, collaborationMode, lastTurnId, tokens, createdAt, updatedAt,
+const persistedFields = ({ id, cwd, preview, name, model, reasoningEffort, approvalPolicy, approvalsReviewer, sandbox, collaborationMode, lastTurnId, lastTurnStatus, tokens, createdAt, updatedAt }) => ({
+  id, cwd, preview, name, model, reasoningEffort, approvalPolicy, approvalsReviewer, sandbox, collaborationMode, lastTurnId, lastTurnStatus, tokens, createdAt, updatedAt,
 });
 const persist = (thread) => {
   if (STATE) appendFileSync(STATE, `${JSON.stringify(persistedFields(thread))}\n`);
@@ -386,6 +386,7 @@ function endTurn(ctx, { status, error = null, items = [], itemsView = "notLoaded
   activeTurns.delete(ctx.threadId);
   ctx.thread.tokens = addUsage(ctx.thread.tokens, ctx.used);
   ctx.thread.lastTurnId = ctx.turnId;
+  ctx.thread.lastTurnStatus = status;
   ctx.thread.updatedAt = Math.floor(clock / 1000);
   ctx.thread.preview ||= ctx.text;
   // What a later process resumes is the thread as this turn left it.
@@ -917,6 +918,33 @@ const SCENARIOS = {
     await hangUntilInterrupted(ctx);
   },
 
+  // Redacted 0.180.0-alpha.5.1 async question notification and terminal event.
+  async "async-terminal"(ctx) {
+    promptItem(ctx);
+    completeItem(ctx, startItem(ctx, agentMessageItem({ id: uid("call"),
+      text: "Which fictitious title?", phase: "final_answer", delivery: "async",
+      questions: [{ title: "Which fictitious title?", options: ["Alpha", "Beta"] }] })));
+    endTurn(ctx, { status: "completed" });
+  },
+
+  async "async-race"(ctx) {
+    promptItem(ctx);
+    completeItem(ctx, startItem(ctx, agentMessageItem({ id: uid("call"),
+      text: "Which fictitious title?", phase: "final_answer", delivery: "async",
+      questions: [{ title: "Which fictitious title?", options: ["Alpha", "Beta"] }] })));
+    await hangUntilInterrupted(ctx);
+  },
+
+  async "async-active"(ctx) {
+    await SCENARIOS["async-race"](ctx);
+  },
+
+  async "async-consume"(ctx) {
+    promptItem(ctx);
+    const final = say(ctx, finalAnswer(ctx.text.includes("fake-choice-239") ? "CONTINUATION_PROOF_731" : "WRONG_CHOICE"));
+    endTurn(ctx, { status: "completed", items: [final], itemsView: "summary" });
+  },
+
   async "finish-first"(ctx) {
     const running = runningCommand(ctx);
     await new Promise((resolve) =>
@@ -1008,6 +1036,13 @@ const methods = {
     reply(requestId, { ...threadAnswer(thread), initialTurnsPage: null, turnsBackwardsCursor: null, itemsBackwardsCursor: null });
   },
 
+  async "thread/turns/list"({ id: requestId, params }) {
+    const thread = threads.get(params.threadId);
+    if (!thread || params.limit !== 1 || params.sortDirection !== "desc" || params.itemsView !== "notLoaded")
+      return fail(requestId, -32602, "invalid latest turn request");
+    reply(requestId, { data: thread.lastTurnId ? [{ id: thread.lastTurnId, status: thread.lastTurnStatus, items: [], itemsView: "notLoaded" }] : [], nextCursor: null, backwardsCursor: null });
+  },
+
   async "thread/read"({ id: requestId, params }) {
     if (params.includeTurns !== false) return fail(requestId, -32602, "metadata only");
     reply(requestId, { thread: { id: params.threadId, agentRole: "reviewer", agentNickname: "TestReviewer", parentThreadId: null } });
@@ -1049,7 +1084,8 @@ const methods = {
     const thread = threads.get(params.threadId);
     if (!thread) return fail(requestId, -32600, `Invalid request: unknown thread ${params.threadId}`);
     const text = (params.input ?? []).filter((part) => part?.type === "text").map((part) => part.text ?? "").join("\n");
-    const [, name = "echo", arg = ""] = /^scenario:([\w-]+)(?:\s+([\s\S]*))?$/.exec(text.trim()) ?? [];
+    const [, scenarioName = "echo", arg = ""] = /^scenario:([\w-]+)(?:\s+([\s\S]*))?$/.exec(text.trim()) ?? [];
+    const name = text.startsWith("Reply to the earlier asynchronous question") ? "async-consume" : scenarioName;
     // `effort` and `collaborationMode` hold for this turn and the later ones (v2/TurnStartParams.ts).
     if (params.effort != null) thread.reasoningEffort = params.effort;
     if (params.collaborationMode) thread.collaborationMode = params.collaborationMode;
@@ -1080,7 +1116,7 @@ const methods = {
     if (["user-input", "approval", "file-change-approval", "permissions", "parallel", "secret-input"].includes(name)) {
       void hangUntilInterrupted(ctx);
     }
-    const scenario = SCENARIOS[planning ? "plan" : name === "burst" ? "echo" : name === "slow-turn" ? "hang" : name];
+    const scenario = SCENARIOS[planning && !name.startsWith("async-") ? "plan" : name === "burst" ? "echo" : name === "slow-turn" ? "hang" : name];
     // An async scenario runs up to its first pause before it returns its promise.
     const running = scenario ? scenario(ctx) : endTurn(ctx, { status: "failed", error: turnError(`Unknown scenario "${name}".`, "other"), threadStatus: "systemError" });
     if (outbox) flushOutbox();
@@ -1105,10 +1141,24 @@ const methods = {
     // Send both frame orders in a single write to exercise promise/notification ordering.
     outbox = [];
     if (name === "steer" && ctx.arg === "late") endTurn(ctx, { status: "completed" });
+    if (name === "async-race") {
+      endTurn(ctx, { status: "completed" });
+      if (ctx.arg === "late") reply(requestId, { turnId });
+      else fail(requestId, -32600, "wrong active turn");
+      return flushOutbox();
+    }
     reply(requestId, { turnId });
     if (activeTurns.has(ctx.threadId)) {
       promptItem({ ...ctx, text: input.text });
       if (name === "steer") endTurn(ctx, { status: "completed" });
+      if (name === "async-active") {
+        const final = say(ctx, finalAnswer(input.text.includes("fake-choice-239") ? "ACTIVE_PROOF_731" : "WRONG_CHOICE"));
+        // ACK first; yield to model processing rather than batch with completion.
+        flushOutbox();
+        await sleep(35);
+        endTurn(ctx, { status: "completed", items: [final], itemsView: "summary" });
+        return;
+      }
     }
     flushOutbox();
   },

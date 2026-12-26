@@ -236,6 +236,7 @@ export async function openThread(client, { cwd, threadId, mode, model, thoughtLe
   }
   return {
     threadId: thread.id,
+    threadStatus: thread.status?.type ?? null,
     continued: Boolean(threadId),
     // The name a user gave the thread, else Codex's preview, which is the first message (measured, L197: name null, preview the task).
     title: thread.name || thread.preview || "",
@@ -364,7 +365,7 @@ export async function runTurn(
   const end = (outcome) => {
     if (settled) return;
     settled = true;
-    control?.finish("cancelled");
+    control?.finish(outcome.type === "completed" && turn?.status === "completed" && !stopDelivered ? "completed" : "cancelled");
     resolveEnd(outcome);
   };
 
@@ -550,6 +551,8 @@ export async function runTurn(
     if (stopReason) deliverStop();
 
     const outcome = await ended;
+    // Preserve authoritative RPC rejections while closing a completed async turn.
+    await control?.drain();
     if (outcome.type === "exit") throw BridgeError.fromExit(outcome.exit, "Codex agent exited before the turn ended");
 
     // Metadata requests never hold the turn open for more than the short RPC deadline.

@@ -390,7 +390,7 @@ test("show prints the whole record with the transcript; run and wait print the s
 
 test("list is newest first, with --limit, and leaves out what is not a run", (t) => {
   const box = sandbox(t);
-  let now = new Date("2026-12-12T10:00:00Z").getTime();
+  let now = Date.now() - 5 * 60_000;
   const store = new RunStore({ home: box.bridgeHome, now: () => new Date((now += 60_000)) });
   const older = store.create({ text: "older", cwd: "/a" });
   const newer = store.create({ text: "newer", cwd: "/b", mode: "plan" });

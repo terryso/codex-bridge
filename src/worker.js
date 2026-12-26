@@ -45,6 +45,7 @@ export async function runWorker(runId, { env = process.env } = {}) {
     sessionId: result.sessionId ?? store.readStatus(runId)?.sessionId ?? null,
     finishedAt: new Date().toISOString(),
     error: result.error?.message ?? null,
+    ...(result.deferredQuestions ? { deferredQuestions: result.deferredQuestions } : {}),
   });
   log(`finished: ${result.state}${result.error ? ` — ${result.error.message}` : ""}`);
   return result.exitCode;

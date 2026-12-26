@@ -45,6 +45,7 @@ Usage:
   codex-bridge wait [runId] [--timeout S]         Wait for a background task and print its result
   codex-bridge status [runId] [--full]            Bounded progress and result summary; --full includes the old result
   codex-bridge answer <runId> <questionId> [-]    Read one non-secret answer from stdin
+  codex-bridge continue <runId> <questionId> [-] Explicitly resume the thread in a NEW turn; uses model quota
   codex-bridge approve <runId> <approvalId>       Grant the pending request once (permissions for this turn)
   codex-bridge deny <runId> <approvalId>          Decline one pending request
   codex-bridge steer <runId> [-]                  Read additional non-secret instructions from stdin
@@ -264,6 +265,7 @@ function finalizeRun(store, runId, result) {
     sessionId: result.sessionId ?? store.readStatus(runId)?.sessionId ?? null,
     finishedAt: new Date().toISOString(),
     error: result.error?.message ?? null,
+    ...(result.deferredQuestions ? { deferredQuestions: result.deferredQuestions } : {}),
   });
 }
 
@@ -283,12 +285,17 @@ async function commandRun(argv, ctx) {
   // A request that cannot run is not a run, so it is checked before anything is recorded.
   // executeTask checks it again, which is what covers the worker of `start`.
   const request = validateRequest(buildRequest(parsed, text));
+  return runOwnedRequest(request, ctx, { quiet: parsed.quiet });
+}
+
+async function runOwnedRequest(request, ctx, { quiet, storedRequest = request, privateTexts = [], continuation } = {}) {
   const store = storeFor(ctx.env);
-  const run = store.create(request);
+  const run = store.create(storedRequest);
+  if (continuation) store.writeContinuation(continuation.runId, { ...continuation.claim, state: "started", continuationRunId: run.runId });
   request.runId = run.runId;
   process.title = `${RUN_TITLE} ${run.runId}`;
   store.updateStatus(run.runId, { state: "running", pid: process.pid });
-  const reporter = reporterFor(store, run.runId, request, { quiet: parsed.quiet, stderr: ctx.stderr });
+  const reporter = reporterFor(store, run.runId, request, { quiet, stderr: ctx.stderr });
 
   // Ctrl-C / SIGTERM: stop the turn cleanly and still report what happened.
   const controller = new AbortController();
@@ -298,13 +305,21 @@ async function commandRun(argv, ctx) {
 
   let result;
   try {
-    result = await executeOwned(request, store, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal });
+    result = await executeOwned(request, store, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal, privateTexts });
   } finally {
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
   }
+  if (continuation) {
+    result.continuationOf = { runId: continuation.runId, questionId: continuation.claim.questionId,
+      threadId: continuation.claim.threadId, turnId: continuation.claim.turnId };
+  }
   reporter.finish(result);
   finalizeRun(store, run.runId, result);
+  if (continuation) store.writeContinuation(continuation.runId, {
+    ...continuation.claim, state: "finished", continuationRunId: run.runId,
+    continuationTurnId: result.turnId ?? null, outcome: result.state,
+  });
   ctx.emit(publicResult(result));
   return result.exitCode;
 }
@@ -421,8 +436,13 @@ async function liveStatus(store, runId, status) {
   const current = statusOf(store, runId);
   const result = store.readResult(runId);
   const lost = !alive && current.pid && !result && !FINAL_STATES.includes(current.state);
-  return { ...current, state: result?.state ?? (lost ? "failed" : current.state), alive,
-    ...(lost ? { error: "worker-lost" } : {}), controlActive: false, pending: [] };
+  const continuation = store.readContinuation(runId);
+  const deferredQuestions = result?.state === "completed" ? result.deferredQuestions ?? [] : [];
+  const waiting = !continuation && deferredQuestions.some((q) => q.disposition === "awaiting_continuation");
+  return { ...current, state: waiting ? "waiting_for_input" : result?.state ?? (lost ? "failed" : current.state), alive,
+    ...(result ? { turnState: result.state } : {}),
+    ...(lost ? { error: "worker-lost" } : {}), controlActive: false, pending: [],
+    deferredQuestions, ...(continuation ? { continuation } : {}) };
 }
 
 async function commandStatus(argv, ctx) {
@@ -438,9 +458,8 @@ async function commandStatus(argv, ctx) {
     return line ? [{ t: event.t, line: options.full ? line : preview(line, 300) }] : [];
   }).slice(-15);
   const result = store.readResult(runId);
-  if (result && status.interactive) {
-    Object.assign(status, { state: result.state, pending: [], controlActive: false });
-  }
+  // A completed model turn with a durable question can still be a waiting task.
+  // liveStatus distinguishes that projection from the immutable turn result.
   ctx.emit({
     ...status,
     progress,
@@ -477,6 +496,11 @@ function commandControl(command) {
     if (!store.exists(runId)) return notFound(ctx, runId);
     const status = statusOf(store, runId);
     try {
+      const ended = store.readResult(runId);
+      if (command === "answer" && ended?.deferredQuestions?.some((q) => q.id === id
+          && q.disposition === "awaiting_continuation") && !store.readContinuation(runId)) {
+        throw new BridgeError("The original turn ended. Check status and explicitly use continue to start a new turn (model quota).", { kind: "continuation-required" });
+      }
       if (status.runId !== runId || !status.interactive || !status.controlActive || !status.turnId ||
           !status.sessionId || FINAL_STATES.includes(status.state) || store.readResult(runId) || !ownerAlive(status)) {
         throw new BridgeError("No active interactive turn for this run.", { kind: "inactive-turn" });
@@ -493,6 +517,56 @@ function commandControl(command) {
       return document.exitCode;
     }
   };
+}
+
+/** Deliberately start a NEW turn in the original thread, never as a fallback for answer.
+ * The new request record contains only a placeholder; answer text stays in memory.
+ * Claims are one per original run and never automatically cleared after a crash.
+ */
+async function commandContinue(argv, ctx) {
+  const args = argv.filter((arg) => arg !== "--compact" && arg !== "--debug");
+  if (args.at(-1) === "-") args.pop();
+  const [runId, questionId] = args;
+  if (args.length !== 2 || !isRunId(runId) || !/^[a-f0-9-]{36}$/.test(questionId)) {
+    throw new BridgeError("continue requires a run id and deferred question id; pass a non-secret answer only on stdin.", { kind: "usage" });
+  }
+  const store = storeFor(ctx.env);
+  if (!store.exists(runId)) return notFound(ctx, runId);
+  const status = statusOf(store, runId);
+  const original = store.readRequest(runId);
+  const result = store.readResult(runId);
+  const question = result?.deferredQuestions?.find((q) => q.id === questionId
+    && q.disposition === "awaiting_continuation" && q.kind === "asyncQuestion"
+    && q.threadId === result.sessionId && q.turnId === result.turnId);
+  if (!question || result.state !== "completed" || !original?.interactive || !result.sessionId || !result.turnId || ownerAlive(status)) {
+    throw new BridgeError("Only a completed, exited interactive turn with an unanswered async question can be continued.", { kind: "continuation-unavailable", runId });
+  }
+  if (store.readContinuation(runId)) {
+    throw new BridgeError("A continuation is already claimed; inspect status, never automatically retry.", { kind: "continuation-claimed", runId });
+  }
+  if (!Object.hasOwn(MODES, result.effectiveMode) || !result.approvalsReviewer || !result.sandbox || !result.approvalPolicy
+      || typeof question.question !== "string" || !validText(question.question)) {
+    throw new BridgeError("Cannot reproduce the original control settings or question safely.", { kind: "continuation-unavailable", runId });
+  }
+  const answer = await controlText(ctx.stdin);
+  const text = `Reply to the earlier asynchronous question "${question.question}": ${answer}`;
+  const request = validateRequest({
+    cwd: original.cwd, text, sessionId: result.sessionId, mode: result.effectiveMode,
+    model: result.model?.modelId ?? original.model, thoughtLevel: result.model?.options?.reasoningLevel ?? original.thoughtLevel,
+    approvalsReviewer: result.approvalsReviewer,
+    interactive: true, interactionTimeoutMs: original.interactionTimeoutMs, timeoutMs: original.timeoutMs,
+    recordWire: Boolean(original.recordWire),
+    continuationExpected: { turnId: result.turnId, approvalPolicy: result.approvalPolicy, approvalsReviewer: result.approvalsReviewer,
+      sandbox: result.sandbox, effectiveMode: result.effectiveMode },
+  });
+  const claim = store.claimContinuation(runId, { questionId, threadId: result.sessionId, turnId: result.turnId });
+  // An ordinary --session run can still exist outside this command, so check the
+  // server's actual latest turn after resuming, before asking for new model work.
+  return runOwnedRequest(request, ctx, {
+    privateTexts: [answer, text],
+    storedRequest: { ...request, text: "[private continuation answer omitted]", continuationOf: { runId, questionId } },
+    continuation: { runId, claim },
+  });
 }
 
 /** Independent, caller-selected verification. Never run text supplied by the model as a command. */
@@ -696,6 +770,7 @@ const COMMANDS = {
   wait: commandWait,
   status: commandStatus,
   answer: commandControl("answer"),
+  continue: commandContinue,
   approve: commandControl("approve"),
   deny: commandControl("deny"),
   steer: commandControl("steer"),

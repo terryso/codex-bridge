@@ -626,3 +626,9 @@ plan 模式的一轮，交出的计划就是 `response`：
 带 `--record-wire` 时，桥接把协议报文写到 `wire.ndjson`，两个方向都记，每帧一行，形如 `{"t": …, "dir": "in" | "out", …报文本身}`。`t` 是毫秒时间戳，`dir` 是方向。第一行是桥接发出的 `initialize`。
 
 键名以 `email`、`token`、`userId`、`accountId` 结尾的值（不分大小写）一律写成 `<redacted>`。布尔值不抹：桥接自己发出的 `account/read` 请求在记录里是 `{"includeToken":false,"refreshToken":false}`，两个值都看得到。这份文件是拿来分享的调试记录，所以先抹掉再写，事件和结果里也都没有这些值（`src/codex/driver.js` 的 `withoutAccountIdentifiers`）。
+
+### 完成轮次的异步问题
+
+`deferredQuestions[]` 是已完成轮的有限、安全问题数据，不是活动 RPC。每项包括原 `id`、`threadId`、`turnId`、`question`、可选 `options`、时间与 `disposition`。已有 `expiresAt` 只表示先前活跃轮的期限。未答或已明确拒绝追加的项为 `awaiting_continuation`，回执不明确为 `delivery_unknown`（不得重复发送）。若前者存在，`status` 为 `waiting_for_input`、`turnState: completed`、`pending: []`；原 `wait`、`show` 仍为 `state: completed`，携带 `taskState: waiting_for_input`。此时不存在等待服务器 RPC 的进程。
+
+仅在调用者明确授权新一次模型调用时，以 stdin 普通文本运行 `continue <runId> <questionId>`。原线程的设置、最新轮次及完成状态必须匹配。原运行的 `continuation` 是持久化的单次 claim/执行回执；新运行的 `continuationOf` 引用原运行、问题、线程和轮。失败/进程丢失后也不得自动重发。注意 `continue` 启动新轮而非原轮恢复；其退出码遵照 `run`。

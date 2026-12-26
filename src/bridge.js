@@ -9,6 +9,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { connectAppServer, DEFAULT_MODE, listModels, listThreads, MODES, openThread, readAccount, runTurn, startAppServer } from "./codex/driver.js";
 import { createHostPolicy, PERMISSION_POLICIES, permissionWarnings } from "./codex/host.js";
@@ -239,6 +240,21 @@ export async function executeTask(request, { env = process.env, home = homedir()
     planMode = validated.mode === "plan" || (thread.inPlanMode === true && validated.mode === undefined);
     permissionMode = permissionModeOf(thread, { asked: validated.mode, planMode });
     effectiveMode = planMode ? "plan" : permissionMode;
+    if (validated.continuationExpected) {
+      const expected = validated.continuationExpected;
+      if (thread.threadId !== validated.sessionId || thread.threadStatus === "active" ||
+          !isDeepStrictEqual(thread.sandbox, expected.sandbox) || !isDeepStrictEqual(thread.approvalPolicy, expected.approvalPolicy) ||
+          thread.approvalsReviewer !== expected.approvalsReviewer || effectiveMode !== expected.effectiveMode) {
+        throw new BridgeError("Original thread controls changed or a turn is already active. No new turn was started.", { kind: "continuation-unavailable" });
+      }
+      const page = await client.request("thread/turns/list", {
+        threadId: thread.threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+      });
+      const latest = page?.data?.[0];
+      if (latest?.id !== expected.turnId || latest?.status !== "completed") {
+        throw new BridgeError("The thread advanced or no longer has the original completed turn. No new turn was started.", { kind: "continuation-unavailable" });
+      }
+    }
     model = {
       providerId: thread.modelProvider,
       modelId: thread.model,

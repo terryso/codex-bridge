@@ -14,6 +14,8 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  closeSync,
+  fsyncSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -36,6 +38,7 @@ export const RUN_FILES = {
   wire: "wire.ndjson",
   activity: "activity.json",
   verification: "verification.json",
+  continuation: "continuation.json",
 };
 
 const RETENTION_DAYS_DEFAULT = 14;
@@ -218,6 +221,35 @@ export class RunStore {
     return withActivity(status, activity);
   }
 
+  // This claim is exclusive for the original run, not for individual questions.
+  // Once a caller has consented to a new turn, an interruption is ambiguous:
+  // never auto-clear the claim and risk another model turn.
+  readContinuation(runId) {
+    const file = this.path(runId, RUN_FILES.continuation);
+    return readJson(file) ?? (existsSync(file) ? { state: "claim_unreadable" } : null);
+  }
+
+  claimContinuation(runId, { questionId, threadId, turnId }) {
+    const file = this.path(runId, RUN_FILES.continuation);
+    let fd;
+    try {
+      fd = openSync(file, "wx", 0o600);
+    } catch (error) {
+      if (error.code === "EEXIST") throw new BridgeError("A continuation is already claimed; inspect status, never automatically retry.", { kind: "continuation-claimed", runId });
+      throw error;
+    }
+    const record = { state: "claimed", questionId, threadId, turnId, claimedAt: this.now().toISOString() };
+    try {
+      writeFileSync(fd, JSON.stringify(record) + "\n");
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    return record;
+  }
+
+  writeContinuation(runId, continuation) {
+    writeJsonAtomic(this.path(runId, RUN_FILES.continuation), continuation);
+  }
+
   readVerification(runId) {
     return readJson(this.path(runId, RUN_FILES.verification)) ?? { state: "not_run" };
   }
@@ -270,7 +302,10 @@ export class RunStore {
         return {
           runId,
           state: status.state ?? "unknown",
-          sessionId: status.sessionId ?? null,
+          sessionId: status.sessionId ?? request.sessionId ?? null,
+          ...(status.deferredQuestions?.some((q) => q.disposition === "awaiting_continuation") ? {
+            taskState: this.readContinuation(runId) ? "continuation_claimed" : "waiting_for_input",
+          } : {}),
           cwd: status.cwd ?? request.cwd ?? null,
           mode: request.mode ?? null,
           promptPreview: status.promptPreview ?? preview(request.text),

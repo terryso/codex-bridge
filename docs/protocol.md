@@ -541,7 +541,7 @@ core 的错误怎样映射过来（`codex-rs/protocol/src/error.rs:569-615`）�
 
 ## 15. 交互控制的协议依据
 
-本节按公开源码、生成的 TypeScript 类型和本仓库假 app-server 编写。**没有启动真实 Codex 验证交互流程**。§14 中已有的命令审批、异步消息和中断实测各自只证明当时观察到的报文。下列链接固定在 `rust-v0.177.4`。
+本节按公开源码、生成的 TypeScript 类型和本仓库假 app-server 编写。本节原先仅有假 app-server 的交互验证。下文补充桌面 App bundle 0.180.0-alpha.5.1 实测曾出现的原轮已结束但问题未答场景。§14 中已有的命令审批、异步消息和中断实测各自只证明当时观察到的报文。下列链接固定在 `rust-v0.177.4`。
 
 ### 追加输入
 
@@ -552,7 +552,7 @@ core 的错误怎样映射过来（`codex-rs/protocol/src/error.rs:569-615`）�
 ### 同步请求和异步提问
 
 - [阻塞问题的类型](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L1975-L2055) 里，每题有独立的 `id`。桥接对一个 `item/tool/requestUserInput` 只回一帧，以原 RPC 的 `id` 返回 `{answers: {<原问题 id>: {answers: [<文本>]}}}`。仅支持阻塞请求，`isBlocking` 缺省按真处理。不依赖弃用的 `autoResolutionMs`。
-- [异步消息的问题](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/items.rs#L152-L162) 可以只有 `title` 和 `options`。§3 的 `delivery: "async"` 通知没有可应答的 RPC。桥接为每题生成本地 id，`answer` 将题目和答复作为普通文本追加。没有直接绑定模型内部问题的协议保证。轮次结束后，调用方可另选 `--session` 追问。
+- [异步消息的问题](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/items.rs#L152-L162) 可以只有 `title` 和 `options`。§3 的 `delivery: "async"` 通知没有可应答的 RPC。桥接为每题生成本地 id，`answer` 将题目和答复作为普通文本追加。没有直接绑定模型内部问题的协议保证。轮次成功结束后，安全的未答问题移入独立的 `deferredQuestions`；明确确认后才用 `continue` 开启原线程的新一轮。追加回执不明确不自动重试。
 - [serverRequest/resolved](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/ServerRequestResolvedNotification.ts) 只带 `threadId` 和 `requestId`。按[服务端线程状态实现](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/thread_state.rs#L339-L359)，它也可能来自撤销。桥接按线程和带类型的原 RPC id 移除仍等待的请求，不把该通知当成对用户答案的确认。
 - [命令审批参数](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L1692-L1753) 中，同一条目可以有多次审批。不能只用 `itemId` 定位。命令和补丁只回 `accept` 或 `decline`。按[权限应答类型](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v2/permissions.rs#L860-L894)，权限申请的最短范围是 `turn`，本轮之后不延续。
 
@@ -561,3 +561,7 @@ core 的错误怎样映射过来（`codex-rs/protocol/src/error.rs:569-615`）�
 ### 建议的单轮人工验证（未执行）
 
 先核对目标二进制的版本及对应版本生成的上述类型，确认 `turn/steer` 有 `expectedTurnId` 和返回的 `turnId`。用独立临时项目和运行目录执行一次 `start --interactive --mode plan --approvals-reviewer user --timeout 90`，任务要求先用 `request_user_input` 问一个有两个普通选项的问题，等答复后只给计划，不运行命令、不改文件。轮询 `status`，只按实际出现的待办操作。若观察到阻塞问题，经 stdin 回答后核对 `sent`、`wait` 的同一线程和轮次及计划内容。有活跃时间窗时可以另发一次非敏感 `steer`，核对匹配回执和计划。若只出现异步消息，只能验证追加输入。没有出现的请求类型仍待实测。不要为补测自动新开任务。
+
+#### 0.180.0-alpha.5.1 异步问题生命周期
+
+桌面 App bundle 上的先前实测出现带 `title` 与 `options` 的异步 `agentMessage`，距离实际的 `turn/completed` 约 4.8 秒，原轮已完成但问题未回答；这不是仍在运行的阻塞 RPC。与安装的同版本二进制生成的 TypeScript schema 核对：`AsyncUserInputQuestion` 仍是 `{title, options}`；`TurnSteerParams` 必须有 `expectedTurnId`，`TurnSteerResponse` 返回 `turnId`；真正的 `ToolRequestUserInputParams` 有 `threadId, turnId, itemId, questions, isBlocking, autoResolutionMs`。新轮前使用 `thread/turns/list` 的 `{threadId, limit:1, sortDirection:"desc", itemsView:"notLoaded"}` 核对原轮仍是最新已完成轮。确定性假服务端测试涵盖原 RPC、活动轮追加、原轮结束后明确新轮、inactive-turn/迟到回执竞态与已前进线程。假服务端证明控制路径，不代表模型必然遵循指示。

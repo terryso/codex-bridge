@@ -1,4 +1,5 @@
-// One owner, one turn. The ledger and partial answers live only in this process.
+// One owner, one turn. Reverse RPC answers and private input stay in memory.
+// Unanswered async notifications can outlive the completed turn as safe, bounded metadata.
 // Public ids are random per question/approval. Protocol ids can be 0, repeat on
 // another connection, or be shared by every question of a single reverse RPC.
 import { randomUUID } from "node:crypto";
@@ -33,15 +34,19 @@ export class TurnControl {
   #operations = new Set();
   #submitted = new Set();
   #writing = new Map();
+  #deferred = new Map();
+  #asyncWrites = new Set();
+  #finishReason = null;
   #lifetime = new AbortController();
   #steering = false;
 
-  constructor({ runId, timeoutMs, checkpoint, emit }) {
+  constructor({ runId, timeoutMs, checkpoint, emit, privateTexts = [] }) {
     this.runId = runId;
     this.timeoutMs = timeoutMs;
     this.checkpoint = checkpoint;
     this.emit = emit;
     this.active = false;
+    for (const text of privateTexts) this.#submitted.add(text);
   }
 
   begin({ threadId, turnId, client, record, stop, tracker, deadline }) {
@@ -61,13 +66,34 @@ export class TurnControl {
     return { state, pending, controlActive: this.active };
   }
 
+  // Only a confirmed completed turn can expose a deferred question to a new turn.
+  // Unknown delivery is reviewable, never actionable: an ACK may have been lost.
+  deferredQuestions() {
+    return this.#finishReason === "completed"
+      ? [...this.#deferred.values()].map((item) => this.sanitize(item))
+      : [];
+  }
+
+  async drain() {
+    await Promise.allSettled(this.#asyncWrites);
+  }
+
+  #defer(item, disposition = "awaiting_continuation") {
+    if (this.#deferred.size >= MAX_PENDING && !this.#deferred.has(item.meta.id)) return;
+    this.#deferred.set(item.meta.id, {
+      ...item.meta, ...item.view, disposition,
+      // expiresAt is a live-turn control deadline, not the lifetime of this question.
+      deferredAt: new Date().toISOString(),
+    });
+  }
+
   #publish() {
-    this.checkpoint(this.#snapshot(false));
+    this.checkpoint({ ...this.#snapshot(false), deferredQuestions: this.deferredQuestions() });
   }
 
   // In particular, never show a partial command and then let it be approved.
   #add(group, items) {
-    if (!items.length || items.length + this.#pending.size > MAX_PENDING) return false;
+    if (!items.length || items.length + this.#pending.size + (group.kind === "asyncQuestion" ? this.#deferred.size + this.#asyncWrites.size : 0) > MAX_PENDING) return false;
     for (const { key, view } of items) {
       const detail = JSON.stringify({ key, view });
       if (Buffer.byteLength(detail) > MAX_DETAIL_BYTES || sensitive.test(detail)) return false;
@@ -122,6 +148,10 @@ export class TurnControl {
       if (group.until > now) continue;
       this.#event("expired", { kind: group.kind });
       if (group.kind !== "asyncQuestion") return this.stop("timeout");
+      for (const id of group.ids) {
+        const item = this.#pending.get(id);
+        if (item) this.#defer(item);
+      }
       this.#release(group);
       this.#record(group, "expired");
       this.#publish();
@@ -192,11 +222,18 @@ export class TurnControl {
   finish(reason) {
     if (!this.active) return;
     this.active = false;
+    this.#finishReason = reason;
     this.#lifetime.abort();
     for (const settle of this.#writing.values()) settle("cancelled");
     for (const group of new Set(Array.from(this.#pending.values(), (p) => p.group))) {
+      if (reason === "completed" && group.kind === "asyncQuestion") {
+        for (const id of group.ids) {
+          const item = this.#pending.get(id);
+          if (item) this.#defer(item);
+        }
+      }
       this.#release(group);
-      this.#record(group, reason);
+      this.#record(group, reason === "completed" && group.kind === "asyncQuestion" ? "awaiting_continuation" : reason === "completed" ? "cancelled" : reason);
       // Interrupt went out first. If the RPC is still pending, grant nothing.
       if ((reason === "timeout" || reason === "stopped") && group.kind !== "asyncQuestion") {
         this.client.respond(group.requestId, group.approval?.reply(false) ?? { answers: {} });
@@ -235,10 +272,23 @@ export class TurnControl {
     if (!group.ids.size) this.#release(group);
     this.#publish();
     if (group.kind === "asyncQuestion") {
-      const ack = await this.#steer(`Reply to "${view.question}": ${text}`, { opId, id });
-      group.resolutions.push(ack.ok ? "steer_accepted" : ack.reason);
-      if (!group.ids.size) this.#record(group, group.resolutions.find((r) => r !== "steer_accepted") ?? "steer_accepted");
-      return ack;
+      const delivery = (async () => {
+        const ack = await this.#steer(`Reply to "${view.question}": ${text}`, { opId, id }, { asynchronous: true });
+        // If the server explicitly rejects the active-turn precondition, the input
+        // did not reach that turn. A pipe/ACK race is not evidence of non-delivery.
+        if (ack.reason === "inactive-turn") this.#defer(item);
+        else if (!ack.ok && ["delivery-unknown", "ack-mismatch"].includes(ack.reason)) {
+          this.#defer(item, "delivery_unknown");
+        } else if (ack.reason === "steer-unsupported") this.#defer(item);
+        else if (!ack.ok) this.#defer(item, "delivery_unknown");
+        group.resolutions.push(ack.ok ? "steer_accepted" : ack.reason);
+        if (!group.ids.size) this.#record(group, group.resolutions.find((r) => r !== "steer_accepted") ?? "steer_accepted");
+        this.#publish();
+        return ack;
+      })();
+      this.#asyncWrites.add(delivery);
+      try { return await delivery; }
+      finally { this.#asyncWrites.delete(delivery); }
     }
     if (group.ids.size) {
       this.#event("staged", { id, opId });
@@ -271,7 +321,7 @@ export class TurnControl {
     });
   }
 
-  async #steer(text, operation) {
+  async #steer(text, operation, { asynchronous = false } = {}) {
     if (this.#steering) return refused("steer-busy");
     this.#steering = true;
     this.#submitted.add(text);
@@ -280,12 +330,18 @@ export class TurnControl {
     try {
       const ack = await this.client.request("turn/steer", {
         threadId: this.threadId, expectedTurnId: this.turnId, input: [{ type: "text", text, text_elements: [] }],
-      }, { timeoutMs: 5000, signal: this.#lifetime.signal });
-      result = ack?.turnId === this.turnId ? { ok: true, status: "accepted" } : refused("ack-mismatch");
+      // A completed turn can race the reply. For a question, wait a bounded
+      // interval for the RPC's actual rejection rather than infer non-delivery.
+      }, { timeoutMs: 5000, ...(asynchronous ? {} : { signal: this.#lifetime.signal }) });
+      result = !this.active && asynchronous ? refused("delivery-unknown")
+        : ack?.turnId === this.turnId ? { ok: true, status: "accepted" } : refused("ack-mismatch");
     } catch (error) {
       // Error text and data can quote the user's input. Never forward either.
       const unsupported = error.code === -32601 || (error.code === -32600 && /unknown variant .turn\/steer/.test(error.message));
-      result = refused(unsupported ? "steer-unsupported" : error.kind === "protocol" ? "steer-rejected" : "delivery-unknown");
+      const inactive = error.kind === "protocol" && error.code === -32600
+        && /^(?:wrong active turn|no active turn(?: to steer)?|expected active turn does not match|active turn id mismatch)\.?$/i.test(error.message);
+      result = refused(unsupported ? "steer-unsupported" : inactive ? "inactive-turn"
+        : error.kind === "protocol" ? "steer-rejected" : "delivery-unknown");
     } finally {
       this.#steering = false;
     }

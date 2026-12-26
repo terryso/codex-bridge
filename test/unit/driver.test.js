@@ -186,6 +186,7 @@ test("openThread returns the settings Codex says the thread runs with", async (t
   const opened = await openThread(s.client, { cwd: s.cwd, mode: "build", model: "fake-model-max" });
   assert.deepEqual(opened, {
     threadId: opened.threadId,
+    threadStatus: "idle",
     continued: false,
     title: "",
     inPlanMode: false,

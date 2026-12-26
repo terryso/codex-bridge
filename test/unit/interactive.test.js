@@ -34,6 +34,7 @@ function sandbox(t, { capture = true } = {}) {
     HOME: root, CODEX_APP: join(root, "missing.app"), CODEX_BRIDGE_NODE: process.execPath,
     CODEX_BRIDGE_HOME: join(root, "records"), TMPDIR: tmpdir(),
     FAKE_CODEX_ACCOUNT: "test-783@example.invalid,user-95013",
+    FAKE_CODEX_STATE: join(root, "threads.ndjson"),
     ...(capture ? { FAKE_CODEX_LOG: join(root, "received.ndjson") } : {}),
   });
   const outputs = [];
@@ -66,7 +67,7 @@ function sandbox(t, { capture = true } = {}) {
       if (id) {
         const current = await cli(["status", id]);
         if (ready(current)) return current;
-        if (current.result || Date.now() > deadline) assert.fail("unexpected status " + JSON.stringify(current));
+        if (Date.now() > deadline) assert.fail("unexpected status " + JSON.stringify(current));
       }
       if (Date.now() > deadline) assert.fail("no running task");
       await sleep(30);
@@ -326,4 +327,84 @@ test("control requires explicit opt-in and never changes unattended policy", asy
   await status(runId, (s) => Boolean(s.turnId));
   await cli(["steer", runId], "not interactive", "refused");
   await cli(["stop", runId], undefined, 5);
+});
+
+test("completed 0.180.0-alpha.5.1 async notification is durable; explicit new turn consumes unique answer once", async (t) => {
+  const { cli, start, status, frames, checkPrivate } = sandbox(t);
+  const { runId } = await start("async-terminal", "--mode", "plan", "--record-wire");
+  const original = await cli(["wait", runId]);
+  const ended = await status(runId, (s) => !s.alive && Boolean(s.result));
+  assert.equal(original.state, "completed");
+  assert.equal(ended.state, "waiting_for_input");
+  assert.equal(ended.turnState, "completed");
+  assert.deepEqual(ended.pending, []);
+  const [q] = ended.deferredQuestions;
+  assert.equal(q.disposition, "awaiting_continuation");
+  assert.equal(q.question, "Which fictitious title?");
+  assert.equal(q.turnId, original.turnId);
+  await cli(["answer", runId, q.id], "fake-choice-239", "refused");
+  assert.equal(frames().filter((f) => f.method === "turn/start").length, 1);
+  const answers = await Promise.all([
+    cli(["continue", runId, q.id], "fake-choice-239", "race"),
+    cli(["continue", runId, q.id], "fake-choice-239", "race"),
+  ]);
+  assert.equal(answers.filter((x) => x.ok).length, 1);
+  const continued = answers.find((x) => x.ok);
+  assert.equal(continued.sessionId, original.sessionId);
+  assert.notEqual(continued.turnId, original.turnId);
+  assert.ok(JSON.stringify(continued).includes("CONTINUATION_PROOF_731"));
+  assert.equal(frames().filter((f) => f.method === "turn/start").length, 2);
+  assert.equal(frames().filter((f) => f.method === "turn/steer").length, 0);
+  const final = await status(runId);
+  assert.equal(final.continuation.continuationRunId, continued.runId);
+  assert.equal(final.continuation.continuationTurnId, continued.turnId);
+  checkPrivate(runId, "fake-choice-239");
+  checkPrivate(continued.runId, "fake-choice-239");
+});
+
+test("inactive-turn rejection preserves question; completion-before-ACK remains non-actionable", async (t) => {
+  const { cli, start, status, frames, checkPrivate } = sandbox(t);
+  for (const mode of ["reject", "late"]) {
+    const { runId } = await start("async-race " + mode, "--record-wire");
+    const live = await status(runId, pending(1));
+    const q = live.pending[0];
+    await cli(["answer", runId, q.id], "fake-choice-239", "refused");
+    await cli(["wait", runId]);
+    const ended = await status(runId, (s) => !s.alive && Boolean(s.result));
+    assert.equal(ended.deferredQuestions[0].id, q.id);
+    assert.equal(ended.deferredQuestions[0].disposition, mode === "reject" ? "awaiting_continuation" : "delivery_unknown");
+    await cli(["answer", runId, q.id], "fake-choice-239", "refused");
+    if (mode === "late") await cli(["continue", runId, q.id], "fake-choice-239", "refused");
+    checkPrivate(runId, "fake-choice-239");
+  }
+  assert.equal(frames().filter((f) => f.method === "turn/start").length, 2);
+  assert.equal(frames().filter((f) => f.method === "turn/steer").length, 2);
+  assert.equal(frames().some((f) => f.result?.answers), false);
+});
+
+test("active async notification steers exact turn and the unique proof is model output", async (t) => {
+  const { cli, start, status, frames, checkPrivate } = sandbox(t);
+  const { runId } = await start("async-active", "--record-wire");
+  const live = await status(runId, pending(1));
+  const ack = await cli(["answer", runId, live.pending[0].id], "fake-choice-239");
+  assert.equal(ack.turnId, live.turnId);
+  const result = await cli(["wait", runId]);
+  assert.ok(JSON.stringify(result).includes("ACTIVE_PROOF_731"));
+  assert.deepEqual(result.deferredQuestions, []);
+  assert.equal(frames().filter((f) => f.method === "turn/start").length, 1);
+  assert.deepEqual(frames().filter((f) => f.method === "turn/steer").map((f) => [f.params.threadId, f.params.expectedTurnId]), [[live.sessionId, live.turnId]]);
+  checkPrivate(runId, "fake-choice-239");
+});
+
+test("explicit continuation refuses a thread advanced elsewhere before any new turn", async (t) => {
+  const { cli, start, status, frames } = sandbox(t);
+  const { runId } = await start("async-terminal", "--record-wire");
+  const original = await cli(["wait", runId]);
+  const ended = await status(runId, (s) => !s.alive && Boolean(s.result));
+  await cli(["run", "scenario:echo", "--session", original.sessionId]);
+  const [q] = ended.deferredQuestions;
+  const rejected = await cli(["continue", runId, q.id], "fake-choice-239", "refused");
+  assert.equal(rejected.error.kind, "continuation-unavailable");
+  assert.equal(frames().filter((f) => f.method === "turn/start").length, 2);
+  assert.equal(frames().filter((f) => f.method === "turn/steer").length, 0);
 });

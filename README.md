@@ -109,6 +109,7 @@ codex-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `wait [runId] [--timeout S]` | 等后台任务结束并打印结果。省略 runId 表示最近一次 |
 | `status [runId] [--full]` | 当前状态、交互任务的待办 `pending`、最近 15 行进度、子代理观测及精简结果。旧版完整结果用 `--full` |
 | `answer <runId> <questionId> [-]` | 从 stdin 读纯文本，回答 `pending` 里的一个问题 |
+| `continue <runId> <questionId> [-]` | 仅在调用者确认后，从 stdin 读取普通答案，在原线程开启新一轮（消耗模型额度） |
 | `approve <runId> <approvalId>` | 批准指定请求。命令和补丁只批这一次，权限申请最多授予到本轮结束 |
 | `deny <runId> <approvalId>` | 拒绝指定请求 |
 | `steer <runId> [-]` | 从 stdin 读纯文本，给当前活跃轮次追加要求 |
@@ -177,9 +178,16 @@ codex-bridge wait "$runId"
 
 - `userInput` 是阻塞问题，状态为 `waiting_for_input`。同一请求有多题时逐题回答。`status: "staged"` 表示暂存在进程内，答齐才给原请求回一份应答。`status: "sent"` 表示桥接已发出应答。
 - `approval` 的状态为 `waiting_for_approval`，同时有阻塞问题时优先显示此状态。逐条核对工具、命令、路径和权限范围，得到明确许可后才用 `approve`。`canApprove: false` 时只能拒绝，例如带 `grantRoot` 的补丁可能请求会话范围的权限。只处理到达桥接的请求，规则、钩子和自动审查者仍可能提前决定。
-- `asyncQuestion` 是通知，任务可以继续 `running`。对它用 `answer` 会像 `steer` 一样向当前轮次发送一次 `turn/steer`。`status: "accepted"` 只确认服务端回了匹配的轮次 id，模型是否采纳要看最终结果。服务端不支持、拒绝或缺少匹配回执时，命令失败。桥接不会重发或另开一轮。
+- `asyncQuestion` 是通知，任务可以继续 `running`。对它用 `answer` 会像 `steer` 一样向当前轮次发送一次 `turn/steer`。`status: "accepted"` 只确认服务端回了匹配的轮次 id，模型是否采纳要看最终结果。服务端不支持、拒绝或缺少匹配回执时，命令失败。桥接不会自动重发或另开一轮。
+- 原轮确实完成但存在未答异步问题时，`status` 显示 `state: waiting_for_input`、`turnState: completed`，问题在 `deferredQuestions` 而不是 `pending`。原 `wait` 结果保持 `state: completed`，同时记录 `taskState: waiting_for_input`。只有 `disposition: awaiting_continuation` 可继续，收到不明确的回执时标为 `delivery_unknown`，绝不重发。明确取得调用者批准后才执行：
 
-阻塞问题或审批到期时，桥接不授予权限并请求中断本轮。异步问题到期只从待办里移除。等待期间 `--timeout` 照常计时。`wait --timeout` 只限制这次查询。
+  ```bash
+  printf '%s\n' '优先分析登录测试' | codex-bridge continue "$runId" "$questionId"
+  ```
+
+  这是原线程上的**新一轮**，消耗模型额度。原沙箱及审批设置必须保持不变，原轮必须仍是线程最新已完成轮。一个已完成运行只能 claim 一次（即使进程崩溃也不自动解除）；原状态的 `continuation` 记录新运行及新轮 ID。若有多题可在一次普通文本中补充上下文。
+
+阻塞问题或审批到期时，桥接不授予权限并请求中断本轮。异步问题到期从活跃待办移除；原轮完成后仍可识别为待答问题。等待期间 `--timeout` 照常计时。`wait --timeout` 只限制这次查询。
 
 控制命令在 stdout 返回一个 JSON 文档。`ok: true` 只说明这次操作达到了 `status` 所示阶段。跨运行、已处理或过期的条目都不能再答。失败或没收到回执时先查 `status`，不要自动重发。任务结果用 `wait` 取。
 

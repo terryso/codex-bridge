@@ -4,7 +4,7 @@ import { TurnControl } from "./codex/interactive.js";
 import { listenControl } from "./control-socket.js";
 import { errorDocument } from "./result.js";
 
-export async function executeOwned(request, store, { env, signal, onEvent }) {
+export async function executeOwned(request, store, { env, signal, onEvent, privateTexts = [] }) {
   const { runId } = request;
   let close;
   let control;
@@ -14,13 +14,17 @@ export async function executeOwned(request, store, { env, signal, onEvent }) {
       control = new TurnControl({
         runId, timeoutMs: request.interactionTimeoutMs,
         checkpoint: (patch) => store.updateStatus(runId, patch),
-        emit: report,
+        emit: report, privateTexts,
       });
       close = await listenControl(runId, (frame) => control.handle(frame));
       report("control", { runId, action: "listening" });
     }
     const result = await executeTask(request, { env, signal, onEvent: report, control });
-    return control ? control.sanitize(result) : result;
+    if (!control) return result;
+    const deferredQuestions = control.deferredQuestions();
+    return control.sanitize({ ...result, deferredQuestions,
+      ...(deferredQuestions.some((q) => q.disposition === "awaiting_continuation") ? { taskState: "waiting_for_input" } : {}),
+    });
   } catch (error) {
     const result = errorDocument(error, { runId });
     return control ? control.sanitize(result) : result;

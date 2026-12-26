@@ -109,6 +109,7 @@ Rules for an agent:
 | `wait [runId] [--timeout S]` | Waits for a background task and prints the result. Without a runId it takes the latest run |
 | `status [runId] [--full]` | Current state, `pending` requests for interactive runs, last 15 progress lines, observed subagents and bounded result. Use `--full` for the old full result |
 | `answer <runId> <questionId> [-]` | Reads plain text from stdin to answer one question in `pending` |
+| `continue <runId> <questionId> [-]` | With explicit caller authorization, read a non-secret answer from stdin and start a new turn on the original thread (uses model quota) |
 | `approve <runId> <approvalId>` | Approves the specified command or patch once. A permission grant lasts at most until this turn ends |
 | `deny <runId> <approvalId>` | Refuses the specified request |
 | `steer <runId> [-]` | Reads plain text from stdin to give the active turn more instructions |
@@ -177,9 +178,16 @@ codex-bridge wait "$runId"
 
 - `userInput` is a blocking question. The run enters `waiting_for_input`. Answer each question of a batch separately. With `status: "staged"`, the process holds the answer in memory. It replies to the original request once the batch is complete. `status: "sent"` means the bridge sent the reply.
 - `approval` puts the run in `waiting_for_approval`. This state takes priority if a blocking question is also pending. Check each tool, command, path and permission scope. Use `approve` only with explicit authorization. With `canApprove: false` you can only decline, for example when a patch includes `grantRoot` and might request session access. The bridge handles only the requests that reach it. Rules, hooks and the automatic reviewer can decide first.
-- An `asyncQuestion` is a notification. The run can stay `running`. Like `steer`, `answer` for such a question sends one `turn/steer` to the active turn. `status: "accepted"` confirms only that the server returned a matching turn id. Check the final result to see what the model did. The command fails if the server lacks support, refuses or gives no matching acknowledgement. The bridge never retries or starts another turn.
+- An `asyncQuestion` is a notification. The run can stay `running`. Like `steer`, `answer` for such a question sends one `turn/steer` to the active turn. `status: "accepted"` confirms only that the server returned a matching turn id. Check the final result to see what the model did. The command fails if the server lacks support, refuses or gives no matching acknowledgement. The bridge never automatically retries or starts another turn.
+- When a completed turn still has an unanswered asynchronous question, `status` shows `state: waiting_for_input` and `turnState: completed`, with the question in `deferredQuestions`, not `pending`. The original `wait` result remains `state: completed` with `taskState: waiting_for_input`. Only `disposition: awaiting_continuation` can be continued. An ambiguous acknowledgement becomes `delivery_unknown`, never replayed. After explicit caller authorization only:
 
-When a blocking question or approval expires, the bridge grants no permission and asks to interrupt the turn. An expired asynchronous question just leaves the pending list. The task's `--timeout` keeps counting while it waits. `wait --timeout` limits only that query.
+  ```bash
+  printf '%s\n' 'Focus on login tests' | codex-bridge continue "$runId" "$questionId"
+  ```
+
+  This is a **new turn** on the original thread and spends model quota. The original sandbox and approval settings must match, and the original turn must still be the thread's latest completed turn. The bridge claims a finished run at most once, without automatic release even after a crash. The original status's `continuation` records the new run and turn IDs. For multiple questions, include additional context in one plain-text answer.
+
+When a blocking question or approval expires, the bridge grants no permission and asks to interrupt the turn. An expired asynchronous question leaves the active pending list but remains identifiable after successful turn completion. The task's `--timeout` keeps counting while it waits. `wait --timeout` limits only that query.
 
 A control command prints one JSON document on stdout. `ok: true` confirms only the stage shown by `status`. You cannot answer an entry from another run, one already handled or one that expired. On failure or missing acknowledgement, check `status` before acting and avoid automatic retries. Use `wait` for the task result.
 
