@@ -126,7 +126,9 @@
 
 ## 运行记录
 
-每次运行留下哪些文件，字段各是什么，见 [result.md](result.md) 的"运行留下的文件"。看一次运行：`status <runId>` 看状态和最近 15 行进度，`log <runId>` 看纯文本进度和 app-server 的 stderr，`show <runId>` 看结果和完整的对话记录。
+每次运行留下哪些文件，字段各是什么，见 [result.md](result.md) 的"运行留下的文件"。用 `status <runId>` 看状态和最近 15 行进度，`log <runId>` 看事件整理出的纯文本进度，`show <runId>` 看结果和对话记录。交互模式不保存 app-server 的 stderr，报文记录只保留元数据。
+
+交互控制的问题按桥接源码和假服务测试排查，真实 Codex 未实测。先核对运行 id、系统用户、`CODEX_BRIDGE_HOME` 和 `controlActive`。本机需要允许 `/bin/ps` 查询及 Unix 套接字通信。`steer-unsupported` 表示服务端不认识该方法，`steer-rejected` 表示服务端拒绝了请求。`ack-mismatch`、`delivery-unknown` 和连接中断都不能判断模型是否采纳。不要自动重发。等待任务结束后再考虑用 `--session` 续接。
 
 - 记录默认保留 14 天，只删结束了的。一个运行的状态停在 `starting` 或 `running`，而它的进程早就不在了，`list` 会一直列着它，清理也不会删它。对它跑一次 `wait` 或 `stop`，它被标成失败，之后按期删除。
 - `status.json` 读不出一个 JSON 对象时，`status`、`show`、`stop`、`wait` 和 `log --follow` 报 `bridge` 错误，退出码 `1`，`error.message` 指出这个文件。

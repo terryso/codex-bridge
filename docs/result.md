@@ -236,7 +236,7 @@ Codex 的协议不说明一轮写了哪些文件：模型用 shell 写了文件�
 | `itemId` | 请求针对的条目，与 `toolCalls[].toolCallId` 对得上 |
 | `availableDecisions` | Codex 列出的可选应答，原样。审查者的决定里是 `null` |
 | `decision` | `allow` 或 `deny` |
-| `decidedBy` | 谁决定的。`policy:allow` 和 `policy:deny` 是 `--permission-policy`，`hook` 是 `onPermission`，`codex:auto_review` 是 Codex 自己的审查者 |
+| `decidedBy` | `policy:allow` 和 `policy:deny` 来自无人值守策略，`hook` 来自 `onPermission`，`codex:auto_review` 来自 Codex 的审查者。`interactive` 表示已写出调用方的决定。`interactive:<原因>` 表示请求结束或写入异常，见下文 |
 
 一条被拒绝的补丁审批，来自假 app-server：
 
@@ -293,8 +293,8 @@ Codex 的协议不说明一轮写了哪些文件：模型用 shell 写了文件�
 | `threadId` | 线程 id |
 | `kind` | `userInput` 是 `request_user_input` 工具发的请求。`asyncQuestion` 是一条带 `questions` 的异步消息。`elicitation` 是 MCP server 发来的表单 |
 | `toolName` | 前两种是 `request_user_input`，表单是 MCP server 的名字 |
-| `questions` | Codex 给的问题，原样。表单是空数组 |
-| `resolution` | `answered` 是 `onUserInput` 给了回答。`unanswered` 是桥接回了一份空的 `answers`。`unattended` 是异步提问，没有人回答，agent 自己接着做。`declined` 是表单被拒绝 |
+| `questions` | Codex 给的问题。交互模式只保留问题和选项等展示字段。表单和不支持的秘密问题是空数组 |
+| `resolution` | `answered` 表示钩子给了回答或交互模式已写出阻塞请求的回答。`unanswered` 表示回了空答案。`unattended` 表示没有人处理异步提问。`declined` 是表单被拒绝。交互模式的其它取值见下文 |
 
 一条异步提问，来自假 app-server：
 
@@ -531,6 +531,28 @@ plan 模式的一轮，交出的计划就是 `response`：
 
 `sessionId` 在收到 session 事件后即可从 `status` 读取；`turnId` 在收到 turn.started 后更新。`lastActivityAt` 是最新已记录事件时间，不是心跳；`subagents` 是父线程事件及短时限的 metadata-only thread/read 观测，最多保留最近观测的 50 个，未知角色不猜测。活动记录独立于生命周期状态，worker 崩溃时可从事件日志恢复。`start` 打印的文档里，sessionId 是请求给的那个 id，新线程为 null。
 
+### 交互任务的待办和回执
+
+本节按桥接源码和 [CLI 的假服务测试](../test/unit/interactive.test.js) 说明，真实 Codex 未实测。交互只增加运行中的状态以及嵌套的记录内容，最终结果仍用原来的 `codex-bridge/run-result/1`。
+
+- `interactive: true` 表示启动时已选择交互。`controlActive: true` 表示查到了当前活跃轮次的控制通道。每次用 `status` 获取最新的 `pending[]`。已经结束或失去运行进程时，列表为空。进程意外消失且没有结果时，`status` 报告 `alive: false` 和 `worker-lost`，用 `wait` 收取并记录错误。
+- 每个待办都有本地 `id`、`threadId`、`turnId`、`kind` 和 UTC 时间 `expiresAt`。用本地 `id` 回答，不能用 `questions[].requestId`、`permissions[].requestId` 或 `itemId` 替换它。这些协议 id 在不同连接间可能重复。
+- `kind: "userInput"` 表示阻塞问题，状态是 `waiting_for_input`。每题一个待办，含 `question` 及可选的 `header`、`options`、`isOther`。`asyncQuestion` 是可能继续执行的通知，单独出现时状态仍为 `running`。
+- `kind: "approval"` 表示审批，状态 `waiting_for_approval` 优先于阻塞问题。核对 `toolName`、`approvalKind`、`reason`、`command`、`cwd` 和 `canApprove`。视请求还会有 `changes`、`grantRoot`、`environmentId`、`networkApprovalContext`、`additionalPermissions`，或 `permissions` 和 `scope: "turn"`。
+- 最多 16 条待办。每项详情的 JSON 最多 3072 字节，另有包含路由 id 的总长限制。放不下整组时不截断让人批准。桥接拒绝审批，或给阻塞问题回空答案，记 `unsupported`。异步问题不再提供待办。
+
+`answer`、`approve`、`deny`、`steer` 成功时退出码为 0，stdout 的单一 JSON 含 `ok: true`、`command`、`runId`、`threadId`、`turnId`、`opId` 和 `status`。处理指定待办时还带 `id`。
+
+| `status` | 能确认的事情 |
+|---|---|
+| `staged` | 一组题目中还有其它题待答，本题答案只在进程内 |
+| `sent` | 桥接已将整份回答或本次决定写入原 RPC 的管道。协议没有再确认模型是否采纳 |
+| `accepted` | 追加请求收到了匹配的轮次 id。异步提问完整追加后记 `steer_accepted`，不能据此认定模型采用了回答 |
+
+失败时退出码非零，读 `error.kind`。例如 `not-pending`、`wrong-kind`、`inactive-turn`、`approval-unavailable`、`steer-busy`、`steer-unsupported`、`steer-rejected`、`ack-mismatch`、`delivery-unknown` 和 `control-unavailable`。同一时间只允许一次追加。等待追加回执最多 5 秒，连接失效或超时时无法判断对方是否收到，不要自动重发。一个轮次至多接收 4096 个有操作 id 的变更请求，超限或重复会拒绝。新调用的 `steer` 是新请求。
+
+问题的 `resolution` 或审批的 `interactive:` 后缀说明结束原因。`withdrawn` 表示服务端已撤回待办，`stopped` 和 `timeout` 表示桥接发起中断，`cancelled` 表示轮次已结束，`expired` 表示异步提问已过期。追加失败时用对应的错误种类。`write-failed` 和 `write-timeout` 表示向原 RPC 写入失败或超过时限。写入途中结束时，`decision` 只能说明当时准备发送的决定，是否送达未知。尚未作决定的审批不会被批准。
+
 `verify <runId> -- npm test` 只在模型轮次完成且 worker 退出后执行调用者指定的程序；将独立结果、命令、时间、退出码和日志路径记录在独立文件，原 result.json 不变。通过只说明这次命令退出成功；验证未执行、失败或中断不得视为通过。并发验证会拒绝；中断留下的锁需人工核实进程已停止后再移除。
 
 | 命令 | 文档 |
@@ -549,6 +571,8 @@ plan 模式的一轮，交出的计划就是 `response`：
 ~/.codex-bridge/runs/<runId>/
   request.json   任务请求
   status.json    生命周期状态（原子写入，别的进程可以直接轮询）
+  launcher.json  后台任务的启动进程写入的 worker pid
+  activity.json  从事件整理出的线程、轮次及最近活动
   events.ndjson  进度事件，一行一个 JSON
   worker.log     可读的进度日志，以及 app-server 写到 stderr 的行
   result.json    最终结果，含 transcript
@@ -558,9 +582,9 @@ plan 模式的一轮，交出的计划就是 `response`：
 目录的权限是 `0700`，文件是 `0600`。里面有任务的文本、工具的输入输出，可能含代码里的敏感内容。
 
 - `request.json` 是请求本身：`text`、`cwd`、`mode`、`sessionId`、`model`、`thoughtLevel`、`permissionPolicy`、`approvalsReviewer`、`timeoutMs`、`recordWire`、`runId`。没有给的选项不出现在里面。
-- `status.json` 的状态依次是 `starting`、`running`，然后是 `completed`、`failed`、`stopped`、`timeout` 之一。结束时多出 `sessionId`、`finishedAt` 和 `error`。
+- `status.json` 从 `starting` 进入 `running`，最后是 `completed`、`failed`、`stopped`、`timeout` 之一。交互期间还会进入和离开上述两种等待状态。待办检查点只存定位信息，详情由 `status` 向运行进程查询。不要根据磁盘里的旧待办采取行动。
 - 结束了的运行保留 14 天，之后由下一条读写运行记录的命令删除。`CODEX_BRIDGE_RETENTION_DAYS` 改天数，`0` 关掉清理。没有结束的运行不会被删，哪怕它的进程早就不在了。
-- 后台任务是一个独立进程，它拥有自己的 app-server。`start` 启动它的 shell 退出也不影响它。没有守护进程、端口或 socket，状态都在这几个文件里。
+- 后台任务是一个独立进程，它拥有自己的 app-server，启动它的 shell 可以退出。交互模式的 `request.json` 另存 `interactive` 和 `interactionTimeoutMs`。只有交互模式会创建本机 Unix socket，进程正常结束时关闭，不监听 TCP 端口。
 
 ## 进度、日志和事件
 
@@ -583,6 +607,7 @@ plan 模式的一轮，交出的计划就是 `response`：
 |---|---|
 | `session` | 线程开了：`threadId`、`continued`、`permissionMode`、`planMode`、`effectiveMode`、`approvalPolicy`、`sandbox`、`approvalsReviewer`、`model` |
 | `turn.started` | `turnId` |
+| `control` | 交互任务的 `runId` 和 `action`，按需带 `turnId`、本地 `id`、`kind`、`expiresAt`。用 `opId` 关联控制回执与暂存、写出和追加事件 |
 | `tool.start`、`tool.end` | `toolCallId`、`tool`、`title`，结束时还有 `success`、`output`、`durationMs` |
 | `permission` | `permissions[]` 里的一条 |
 | `question` | `questions[]` 里的一条 |
@@ -595,6 +620,8 @@ plan 模式的一轮，交出的计划就是 `response`：
 作为库使用时，`onEvent` 收到的事件多出 `text.delta`（逐片的文本）、`agent.stderr`（app-server 的 stderr，逐行）和带 `recordWire` 时的 `wire`。
 
 ## `--record-wire` 的文件格式
+
+交互模式只记录 `t`、`dir`、报文类别 `type` 和可用的方法名、数字 id，省去载荷。桥接也不记 app-server 的 stderr、流式文本事件和对话记录里的用户消息正文，过滤部分原文回显。已经公开的选项文字可继续出现在后续审批里。若待办详情需要遮盖，桥接按 `unsupported` 处理，避免让人批准缺少内容的请求。初始任务仍保存在 `request.json`，工具和模型输出仍可能包含敏感信息，切勿输入秘密。下文描述无人值守的报文记录，回答字段 `answers` 和标记为秘密的题目也会被遮盖。
 
 带 `--record-wire` 时，桥接把协议报文写到 `wire.ndjson`，两个方向都记，每帧一行，形如 `{"t": …, "dir": "in" | "out", …报文本身}`。`t` 是毫秒时间戳，`dir` 是方向。第一行是桥接发出的 `initialize`。
 

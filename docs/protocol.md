@@ -538,3 +538,26 @@ core 的错误怎样映射过来（`codex-rs/protocol/src/error.rs:569-615`）�
 第 18 次真实任务不是原型跑的，是桥接自己的驱动（`src/codex/`）：`smoke-real.mjs`，0.177.1，`guarded`（`on-request` 加 `workspace-write`），建 `hello.py` 并运行，`completed`。它的输出只打印在了终端上，没有留档，所以这里不引用它的数字。同样的任务此后由端到端测试的 `run` 用例对真实的 `bin/codex-bridge` 跑过三次，都通过（`test/e2e/bridge.e2e.test.js`，日志留在 `.audit/e2e/`）。`m11-plan-persist.ndjson` 里的六轮是第 19 到第 24 次真实任务，脚本 `plan-persist.mjs` 和 `after-plan.mjs`。
 
 只读探测（不调用模型）：`probe2-0.171.0.json`、`probe2-0.177.1.json`、`probe2-0.174.0-alpha.17.json`，脚本是 `probe2.mjs`。三个版本的握手都成立。续接的规则也是只读探测出来的：`m12-resume-defaults.ndjson`（脚本 `resume-defaults.mjs`、`resume-twice.mjs`，标签 S1、S2、S3），用的还是上表 `m11` 里那两条线程。
+
+## 15. 交互控制的协议依据
+
+本节按公开源码、生成的 TypeScript 类型和本仓库假 app-server 编写。**没有启动真实 Codex 验证交互流程**。§14 中已有的命令审批、异步消息和中断实测各自只证明当时观察到的报文。下列链接固定在 `rust-v0.177.4`。
+
+### 追加输入
+
+- [TurnSteerParams.ts](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/TurnSteerParams.ts)、[UserInput.ts](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/UserInput.ts) 和 [TurnSteerResponse.ts](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/TurnSteerResponse.ts) 给出 `turn/steer` 的形状。桥接发送 `{threadId, expectedTurnId, input: [{type: "text", text, text_elements: []}]}`，只接受对应 RPC 应答里的 `turnId === expectedTurnId`。也可对照 [turn.rs 的参数](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v2/turn.rs#L328-L368)。
+- [握手返回值](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v1.rs#L76-L88) 没有方法清单。[服务端处理](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/request_processors/turn_processor.rs#L1298-L1441) 会检查活动轮次和输入。一轮尚未结束也可能拒绝追加。不能用版本号或握手成功推定某次追加可行。
+- 桥接只在调用方明确发送时尝试一次。收到匹配应答表示服务端接受了输入，模型有没有采用要看本轮结果。桥接在收到本轮的 `turn/completed` 或请求中断时就撤销未获回执的追加。若同一批帧先有匹配应答、后有结束通知，保留已接受的结论。反过来则没有可确认的回执。没有第二个 `turn/start`，也不会自动续接。
+
+### 同步请求和异步提问
+
+- [阻塞问题的类型](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L1975-L2055) 里，每题有独立的 `id`。桥接对一个 `item/tool/requestUserInput` 只回一帧，以原 RPC 的 `id` 返回 `{answers: {<原问题 id>: {answers: [<文本>]}}}`。仅支持阻塞请求，`isBlocking` 缺省按真处理。不依赖弃用的 `autoResolutionMs`。
+- [异步消息的问题](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/items.rs#L152-L162) 可以只有 `title` 和 `options`。§3 的 `delivery: "async"` 通知没有可应答的 RPC。桥接为每题生成本地 id，`answer` 将题目和答复作为普通文本追加。没有直接绑定模型内部问题的协议保证。轮次结束后，调用方可另选 `--session` 追问。
+- [serverRequest/resolved](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/ServerRequestResolvedNotification.ts) 只带 `threadId` 和 `requestId`。按[服务端线程状态实现](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/thread_state.rs#L339-L359)，它也可能来自撤销。桥接按线程和带类型的原 RPC id 移除仍等待的请求，不把该通知当成对用户答案的确认。
+- [命令审批参数](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v2/item.rs#L1692-L1753) 中，同一条目可以有多次审批。不能只用 `itemId` 定位。命令和补丁只回 `accept` 或 `decline`。按[权限应答类型](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v2/permissions.rs#L860-L894)，权限申请的最短范围是 `turn`，本轮之后不延续。
+
+[FileChangeRequestApprovalParams.ts](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/FileChangeRequestApprovalParams.ts) 把 `grantRoot` 标为不稳定字段，可能请求本会话剩余时间内的目录写权限，实际是否生效仍不确定。尽管[审批决定](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/typescript/v2/FileChangeApprovalDecision.ts) 区分 `accept` 和 `acceptForSession`，交互模式仍对非空 `grantRoot` 关闭批准选项。补丁没有可展示的完整改动、命令为 `writeStdin` 或无法确认是普通命令或人工命令时，也只允许拒绝。无人值守的既有策略保持不变。
+
+### 建议的单轮人工验证（未执行）
+
+先核对目标二进制的版本及对应版本生成的上述类型，确认 `turn/steer` 有 `expectedTurnId` 和返回的 `turnId`。用独立临时项目和运行目录执行一次 `start --interactive --mode plan --approvals-reviewer user --timeout 90`，任务要求先用 `request_user_input` 问一个有两个普通选项的问题，等答复后只给计划，不运行命令、不改文件。轮询 `status`，只按实际出现的待办操作。若观察到阻塞问题，经 stdin 回答后核对 `sent`、`wait` 的同一线程和轮次及计划内容。有活跃时间窗时可以另发一次非敏感 `steer`，核对匹配回执和计划。若只出现异步消息，只能验证追加输入。没有出现的请求类型仍待实测。不要为补测自动新开任务。

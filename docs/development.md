@@ -14,6 +14,8 @@ node --test test/unit/driver.test.js  # 只跑一个文件
 |---|---|---|
 | `bridge.test.js` | 一次任务从头到尾 | 真实的 `executeTask`，真实的 `src/worktree.js`，假 app-server，真实的管道 |
 | `cli.test.js` | 命令行：stdout、stderr、退出码、运行目录、后台运行、记录损坏时的表现 | 真实的 `bin/codex-bridge`，在干净的环境里：`PATH=/usr/bin:/bin`，没有 Node，启动脚本由 `CODEX_BRIDGE_NODE` 告知 Node 在哪里 |
+| `interactive.test.js` | 交互 CLI 的并发、回执、超时、失去进程及脱敏 | 真实启动脚本，临时目录，假 app-server，需要 Unix socket 和 `/bin/ps` |
+| `control-socket.test.js`、`turn-control.test.js` | 通道权限、大小限制、撤销、原始请求 id 和异常写入 | 本机 Unix socket 和内存中的请求状态 |
 | `driver.test.js` | `src/codex/driver.js`：握手、开线程和续接、一轮、中止与超时、Codex 自己的警告 | 假 app-server |
 | `host.test.js` | `src/codex/host.js`：五种请求的应答，`permissions[]` 的记录，`warnings` 的汇总 | 直接调用，不需要 app-server |
 | `protocol.test.js` | `src/protocol.js`：分帧、请求与应答、反向请求、进程退出 | 自带一个用 `-e` 交给 node 的小假服务 |
@@ -69,6 +71,8 @@ node test/fixtures/fake-codex.mjs app-server     # 在 stdout 上服务这个协
 | `file-change-approval` | 一个 `fileChange` 条目等着 `item/fileChange/requestApproval` |
 | `permissions` | 模型申请更多权限：`item/permissions/requestApproval` |
 | `user-input` | `item/tool/requestUserInput`，两个问题，`isBlocking` 是 `true` |
+| `secret-input`、`parallel [cancel]` | 秘密问题，或在同一批帧中交错出现的审批、提问和撤销。合成场景，真实未实测 |
+| `steer [reject\|unsupported\|mismatch\|late\|no-ack\|exit]` | 追加输入的成功回执、拒绝、不支持、错轮次、结束后回执、无回执或进程退出。合成场景，真实未实测 |
 | `async-question [<ms>]` | 一条带 `questions` 的异步消息，一个 `sleep` 条目，然后是最终消息 |
 | `plan [<text>]` | 两次用量更新，一个 `plan` 条目，没有最终消息。线程在 plan 模式里时，每一轮都跑这个场景，不管文本是什么 |
 | `fail [<object>]` | 警告、配置警告、一个不重试的错误，这一轮 `failed`。参数是 `object` 时 `codexErrorInfo` 是一个对象，并且带细节 |
@@ -102,6 +106,12 @@ node test/fixtures/fake-codex.mjs app-server     # 在 stdout 上服务这个协
 给它加场景，不要另写一个夹具。新场景的依据写在文件开头的清单里：哪一份实测记录，或者注明没有实测过。
 
 假 app-server 对要令牌的 `account/read` 直接拒绝，回 `-32600`。桥接只许不带令牌地问。
+
+### 交互控制的实现
+
+按源码和假服务测试，`src/owner.js` 为 `run` 与 `start` 的 worker 共用入口。`src/control-socket.js` 在有粘滞位的 `/tmp` 下独占创建 `0700` 目录和 `0600` Unix socket，客户端发送前检查所有权和文件类型。每条连接只收一行 JSON，最多 64 KiB，限时 8 秒。调用端不写入答案文件，不传认证令牌。相同系统用户下的进程属于同一个信任范围。
+
+`src/codex/driver.js` 在得知轮次 id 前按顺序暂存通知和控制请求。`src/codex/interactive.js` 将本地问题和审批 id 绑定到该轮次内的原始请求。在等待管道写入前先从待办中移除，避免两个调用方都成功。管道写入失败或超时会请求中断。轮次结束时同步撤销还没收到回执的追加请求。状态文件的写入者只有运行进程，启动进程另写 `launcher.json`，避免用旧快照覆盖等待状态。实际待办以 `status` 的实时查询为准。
 
 ### 自己写的脚本先过一道检查
 

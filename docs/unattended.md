@@ -2,7 +2,7 @@
 
 [README](../README.md) 只列了无人值守时的默认值。这一页写每个默认值的依据和实测，再写 Codex 自己的审查者、plan 模式、续接时的设置、模型与档位、账号与凭据，以及留给用户 Codex 配置的东西。
 
-桥接启动的任务没有人坐在前面点"允许"。凡是桌面 app 会弹窗的地方，桥接都有一个确定的应答，并且把它记进结果。
+默认情况下没有人值守。桌面 app 会弹窗的地方，桥接按下表应答，并把决定记进结果。只有显式传入 `--interactive` 的命令行任务才等待本机调用方。
 
 依据分三种，文中逐条标明：
 
@@ -11,6 +11,8 @@
 - **假 app-server**：只在单元测试的假 app-server（`test/fixtures/fake-codex.mjs`）上走过。假的说的是桥接怎么应答，不是 Codex 怎么反应。
 
 ## 桥接替调用方做了哪些决定
+
+本表适用于默认的无人值守模式。
 
 | 事情 | 默认 | 怎么改 | 在结果里怎么看 |
 |---|---|---|---|
@@ -25,6 +27,20 @@
 | 线程的审查者 | 沿用 Codex 里的配置 | `--approvals-reviewer` | `approvalsReviewer`，`warnings` |
 | 模型和思考档位 | Codex 里配置的默认值 | `--model`、`--thought-level` | `model` |
 | 线程留盘 | 留 | 没有选项 | `sessionId` |
+
+## 显式等待本机调用方
+
+本节依据桥接源码及假 app-server，真实 Codex 未实测。协议依据见 [protocol.md §15](protocol.md#15-交互控制的协议依据)，待办和回执字段见 [result.md](result.md)。
+
+- 在 `run` 或 `start` 上选 `--interactive`，同时指定 `--permission-policy` 会报用法错误。前台和后台都由持有原 app-server 连接的进程处理控制请求。不能把正在执行的无人值守任务临时切换成交互模式。库仍使用钩子。
+- 阻塞问题和审批保持原 RPC 等待。回答一组问题时，每个本地 id 只能提交一次，答齐后才回整组。确认是普通文本才能传给 `answer`。若有任一题标记为秘密，桥接不向调用方转发整组，回空答案并记 `unsupported`。交互模式不处理显式非阻塞的反向提问，也回空答案。MCP 表单仍拒绝。
+- `approve` 和 `deny` 只处理指定的审批，`answer` 或 `steer` 不能替代决定。先核对 `status.pending` 的命令、工作目录、补丁或权限及作用域。`canApprove: false` 时只能拒绝，例如命令没有可用的单次批准选项、缺少补丁内容或申请了未知权限类别。命令和补丁最多批准本次，权限申请最多授予本轮。不会批准整个会话或添加规则。
+- `--interaction-timeout` 以秒计，每个请求默认 300 秒，范围大于 0 且不超过 86400。多题共用一个截止时间，部分回答不延期。到期不再接受决定，先请求中断本轮，对仍在等待的审批拒绝授权，阻塞问题回空答案。已经发往服务端的操作不能撤回。总时限 `--timeout` 包含等待时间。`wait --timeout` 只结束这次查询。
+- 异步消息没有阻塞 RPC。它可能很快被模型自行处理。`answer` 向仍在进行的这一轮追加文本，过期只撤下待办。对尚未开始、已停止或已结束的轮次，桥接不会另起任务。追加失败时不要自动重发。
+
+等待只约束发到桥接的请求。其它并发工作可以继续，规则、钩子和自动审查者仍可能提前决定。需要人工审查时显式选择 `--approvals-reviewer user`。该选项也不能强制所有操作经过审批。`--interactive` 不改变沙箱、线程持久化或 `--mode yolo` 的含义。
+
+只在可信的本机用户环境里使用。相同系统用户下能访问该套接字的进程也能给出决定，包括有相应访问权的工具进程。不要把这条通道当成隔离不可信代码的安全边界。控制文本只从 stdin 读。不要传入秘密，Codex 自己可能把输入保存在对话里。桥接拦截一些看起来像凭据的输入，无法识别任意秘密或模型改写后的内容。
 
 ## 模式在 Codex 里是什么
 
@@ -133,7 +149,7 @@ Codex 有一个配置键 `approvals_reviewer`，默认是 `user`。它是 `auto_
 
 **`request_user_input`。** 模型调用这个工具时是 `item/tool/requestUserInput`。桥接回一份空的 `answers`，这是合法的应答，这一轮接着走（按源码，未实测）。问题记在 `questions[]` 里，`resolution` 是 `unanswered`。这个请求本身没有在真实服务端上见过，桥接的应答只在假 app-server 上走过。
 
-**异步提问。** 实测（0.177.1，`m9-userinput.ndjson`）：任务要模型用 `request_user_input` 提问，当时不在计划模式，模型没有用那个工具。它发了一条带 `questions` 的消息（`phase` 是 `final_answer`，`delivery` 是 `"async"`），然后是一个 30 秒的 `sleep` 条目，再按自己的判断继续。这种提问没有人能回答。桥接把它记进 `questions[]`，`kind` 是 `asyncQuestion`，`resolution` 是 `unattended`。
+**异步提问。** 实测（0.177.1，`m9-userinput.ndjson`），当时不在计划模式，模型发了一条带 `questions` 的消息（`phase` 是 `final_answer`，`delivery` 是 `"async"`），然后是一个 30 秒的 `sleep` 条目，再按自己的判断继续。无人值守时桥接把它记进 `questions[]`，`kind` 是 `asyncQuestion`，`resolution` 是 `unattended`。
 
 **把回答交给它。** 库的 `onUserInput` 收到 `{ threadId, questions, isBlocking }`，返回协议形状的整份回答，形如 `{ answers: { <问题的 id>: { answers: […] } } }`。命令行没有这个钩子。知道答案时，带 `--session` 再跑一轮，把答案写进任务文本。
 
