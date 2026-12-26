@@ -565,3 +565,10 @@ core 的错误怎样映射过来（`codex-rs/protocol/src/error.rs:569-615`）�
 #### 0.180.0-alpha.5.1 异步问题生命周期
 
 桌面 App bundle 上的先前实测出现带 `title` 与 `options` 的异步 `agentMessage`，距离实际的 `turn/completed` 约 4.8 秒，原轮已完成但问题未回答；这不是仍在运行的阻塞 RPC。与安装的同版本二进制生成的 TypeScript schema 核对：`AsyncUserInputQuestion` 仍是 `{title, options}`；`TurnSteerParams` 必须有 `expectedTurnId`，`TurnSteerResponse` 返回 `turnId`；真正的 `ToolRequestUserInputParams` 有 `threadId, turnId, itemId, questions, isBlocking, autoResolutionMs`。新轮前使用 `thread/turns/list` 的 `{threadId, limit:1, sortDirection:"desc", itemsView:"notLoaded"}` 核对原轮仍是最新已完成轮。确定性假服务端测试涵盖原 RPC、活动轮追加、原轮结束后明确新轮、inactive-turn/迟到回执竞态与已前进线程。假服务端证明控制路径，不代表模型必然遵循指示。
+
+**一次受控实测（2026-12-26，0.180.0-alpha.5.1，CLI 入口，ChatGPT 登录，gpt-6.3-astra / low）。** 在空的临时目录和独立运行记录中发起一项虚构选择题（Redwood / Birch），仅选择 Birch 才返回不同于题目选项的唯一结果标记 `CB_PROOF_B_826C`：
+
+- 原轮收到异步问题后完成，原回复 `Question pending`；`wait` 为 `state: completed, taskState: waiting_for_input`，`status` 为 `waiting_for_input / turnState: completed, alive: false, controlActive: false, pending: []`，同时存在一个相同问题 id 的 `awaiting_continuation` 条目。
+- 明确取得授权的一次 `continue` 先发出 `thread/resume`、`thread/turns/list` 再发出一次 `turn/start`，成功退出 0，返回唯一标记 `CB_PROOF_B_826C`。两轮线程 id 相同而轮 id 不同，`continuedSession: true` 且 `continuationOf` 和原运行的回执匹配；计划模式、`on-request`、`user`、只读沙箱及关闭网络访问设置完全相同。
+- 原轮两个模型请求，新轮一个模型请求（合计两轮、三个模型请求），皆报告 `credentialSources: ["login"]`。没有自动重试、没有另外启动任务、没有工具调用及工作目录文件变更；私有回答提示全文未出现在 bridge wire 记录里。
+- 离线完整 suite 为 256/256；真实阻塞 RPC、活跃轮 steer 与 inactive-turn/迟到 ACK 竞态仍只有确定性 fake 回放的验证，不将此次实测扩展为那些路径的真实验证。
