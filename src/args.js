@@ -61,10 +61,12 @@ const VALUE_OPTIONS = {
   "--permission-policy": "permissionPolicy",
   "--approvals-reviewer": "approvalsReviewer",
   "--timeout": "timeout",
+  "--interaction-timeout": "interactionTimeout",
   "--file": "file",
 };
 
 const FLAG_OPTIONS = {
+  "--interactive": "interactive",
   "--record-wire": "recordWire",
   "--quiet": "quiet",
   "--debug": "debug",
@@ -89,6 +91,20 @@ export function parseTaskArgs(argv, command) {
     throw new BridgeError(`Pass the task either as text or with --file, not both.`, { kind: "usage" });
   }
   let timeoutMs;
+  let interactionTimeoutMs;
+  if (options.interactionTimeout !== undefined && !options.interactive) {
+    throw new BridgeError("--interaction-timeout requires --interactive.", { kind: "usage" });
+  }
+  if (options.interactive) {
+    if (options.permissionPolicy !== undefined) {
+      throw new BridgeError("Choose either --interactive or --permission-policy.", { kind: "usage" });
+    }
+    const seconds = Number(options.interactionTimeout ?? 300);
+    if (!(seconds > 0 && seconds <= 86400)) {
+      throw new BridgeError("--interaction-timeout must be positive and at most 86400 seconds.", { kind: "usage" });
+    }
+    interactionTimeoutMs = Math.ceil(seconds * 1000);
+  }
   if (options.timeout !== undefined) {
     const seconds = Number(options.timeout);
     if (!Number.isFinite(seconds) || seconds < 0) {
@@ -116,6 +132,7 @@ export function parseTaskArgs(argv, command) {
     model: options.model,
     thoughtLevel: options.thoughtLevel,
     permissionPolicy: options.permissionPolicy,
+    ...(options.interactive ? { interactive: true, interactionTimeoutMs } : {}),
     // Its value is checked with the rest of the request (validateRequest in bridge.js): the library takes it too.
     approvalsReviewer: options.approvalsReviewer,
     timeoutMs,

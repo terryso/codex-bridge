@@ -16,6 +16,7 @@ const PERSISTED_TYPES = new Set([
   "tool.end",
   "permission",
   "question",
+  "control",
   "warning",
   "timeout",
   "stop.failed",
@@ -36,6 +37,8 @@ export function formatTokens(count) {
 /** Readable one-liners for the event types the driver emits. */
 export function describeEvent(type, data = {}) {
   switch (type) {
+    case "control":
+      return [`run ${data.runId}`, data.action, data.kind, data.id].filter(Boolean).join(" · ");
     case "session": {
       const detail = data.planMode ? ` (read-only; approval policy ${data.approvalPolicy ?? "?"}, sandbox ${data.sandbox ?? "?"})` : "";
       return `session ${data.threadId} ${data.continued ? "resumed" : "created"} · mode ${data.effectiveMode ?? "?"}${detail} · model ${formatModel(data.model)}`;
@@ -53,7 +56,7 @@ export function describeEvent(type, data = {}) {
       // Nobody is attending, so a question is answered through onUserInput or left as it came. The line says
       // which: "resolved" would read as an answer that was given.
       const ended = {
-        answered: "answered through onUserInput",
+        answered: data.interactive ? "sent to Codex" : "answered through onUserInput",
         unanswered: "left unanswered (nobody is attending)",
         unattended: "asked and left unanswered (the agent goes on by itself)",
         declined: "declined (nobody is attending)",

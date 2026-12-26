@@ -11,7 +11,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, parseTaskArgs } from "./args.js";
-import { VERSION, diagnose, executeTask, fetchSessions, isDirectory, validateRequest } from "./bridge.js";
+import { VERSION, diagnose, fetchSessions, isDirectory, validateRequest } from "./bridge.js";
+import { cleanLostControl, sendControl } from "./control-socket.js";
+import { MAX_INPUT_BYTES, validText } from "./codex/interactive.js";
+import { executeOwned } from "./owner.js";
 import { createReporter, describeEvent } from "./reporter.js";
 import { MODES } from "./codex/driver.js";
 import { BridgeError } from "./protocol.js";
@@ -41,6 +44,10 @@ Usage:
   codex-bridge start [text] [options]             Start a task in the background; prints {"runId": ...}
   codex-bridge wait [runId] [--timeout S]         Wait for a background task and print its result
   codex-bridge status [runId] [--full]            Bounded progress and result summary; --full includes the old result
+  codex-bridge answer <runId> <questionId> [-]    Read one non-secret answer from stdin
+  codex-bridge approve <runId> <approvalId>       Grant the pending request once (permissions for this turn)
+  codex-bridge deny <runId> <approvalId>          Decline one pending request
+  codex-bridge steer <runId> [-]                  Read additional non-secret instructions from stdin
   codex-bridge verify <runId> [--timeout S] -- <program> [args...]  Run an explicit local project gate, no model
   codex-bridge log [runId] [--follow] [--tail N]   Progress as plain text
   codex-bridge stop [runId]                       Stop a running task
@@ -65,6 +72,8 @@ Options for run / start:
   --model <id>             Model id as Codex names it                  (default: your Codex default model)
   --thought-level <level>  Reasoning effort of the model, one it takes (default: Codex's)
   --permission-policy P    allow | deny — what to answer when Codex asks for approval   (default: allow)
+  --interactive            Wait for local input and approval instead of using --permission-policy
+  --interaction-timeout S  Seconds per interactive request, greater than 0 up to 86400 (default: 300)
   --approvals-reviewer R   user | auto_review | guardian_subagent — who looks at approvals first
                            (default: not sent, so Codex's configured reviewer stays)
   --timeout <sec>          Give up after <sec>; 0 = no limit            (default: 0)
@@ -239,6 +248,7 @@ function buildRequest(parsed, text) {
     model: parsed.model,
     thoughtLevel: parsed.thoughtLevel,
     permissionPolicy: parsed.permissionPolicy,
+    ...(parsed.interactive ? { interactive: true, interactionTimeoutMs: parsed.interactionTimeoutMs } : {}),
     approvalsReviewer: parsed.approvalsReviewer,
     timeoutMs: parsed.timeoutMs,
     recordWire: Boolean(parsed.recordWire),
@@ -287,9 +297,7 @@ async function commandRun(argv, ctx) {
 
   let result;
   try {
-    result = await executeTask(request, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal });
-  } catch (error) {
-    result = errorDocument(error, { runId: run.runId });
+    result = await executeOwned(request, store, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal });
   } finally {
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
@@ -312,7 +320,7 @@ async function commandStart(argv, ctx) {
     cwd: request.cwd,
     detached: true, // survives the caller's shell; the run directory is the only link
     stdio: ["ignore", logFd, logFd],
-    env: ctx.env,
+    env: { ...ctx.env, CODEX_BRIDGE_HOME: resolve(store.home) },
   });
   const spawned = await new Promise((settle) => {
     child.once("spawn", () => settle(true));
@@ -325,8 +333,7 @@ async function commandStart(argv, ctx) {
     ctx.emit(document);
     return document.exitCode;
   }
-  // Only the pid: the worker may already have moved the state on to "running".
-  store.updateStatus(run.runId, { pid: child.pid });
+  store.launcherPid(run.runId, child.pid);
   ctx.emit({
     runId: run.runId,
     state: store.readStatus(run.runId)?.state ?? "starting",
@@ -375,6 +382,7 @@ async function commandWait(argv, ctx) {
       } else {
         const message = `Run ${runId} has no process running it: ${ownerGone(status)}. See ${store.path(runId, "worker.log")}`;
         document = errorDocument(new Error(message), { kind: "worker-lost", runId });
+        if (status.interactive) cleanLostControl(runId);
         finalizeRun(store, runId, document);
         ctx.emit(document);
       }
@@ -396,6 +404,26 @@ async function commandWait(argv, ctx) {
   }
 }
 
+function routeOf(status) {
+  return { runId: status.runId, threadId: status.sessionId, turnId: status.turnId };
+}
+
+async function liveStatus(store, runId, status) {
+  const alive = ownerAlive(status);
+  if (!status.interactive) return { ...status, alive };
+  if (alive && status.controlActive && status.runId === runId) {
+    // The checkpoint only has ids. Ask the owner for an atomic view with the
+    // actual question/approval details, including any intervening withdrawals.
+    const live = await sendControl({ ...routeOf(status), command: "status" }).catch(() => null);
+    if (live?.ok) return { ...status, alive, state: live.state, pending: live.pending };
+  }
+  const current = statusOf(store, runId);
+  const result = store.readResult(runId);
+  const lost = !alive && current.pid && !result && !FINAL_STATES.includes(current.state);
+  return { ...current, state: result?.state ?? (lost ? "failed" : current.state), alive,
+    ...(lost ? { error: "worker-lost" } : {}), controlActive: false, pending: [] };
+}
+
 async function commandStatus(argv, ctx) {
   const { options, positionals } = parseArgs(argv, { flagOptions: { "--full": "full" }, command: "status" });
   const store = storeFor(ctx.env);
@@ -403,7 +431,7 @@ async function commandStatus(argv, ctx) {
   if (!runId) return notFound(ctx, positionals[0]);
   const events = store.readEvents(runId);
   // Replay the append-only log as well: a crash just after an append cannot lose a session id.
-  const status = withActivity(statusOf(store, runId), projectActivity(events));
+  const status = await liveStatus(store, runId, withActivity(statusOf(store, runId), projectActivity(events)));
   const progress = events.flatMap((event) => {
     const line = describeEvent(event.type, event);
     return line ? [{ t: event.t, line: options.full ? line : preview(line, 300) }] : [];
@@ -411,12 +439,56 @@ async function commandStatus(argv, ctx) {
   const result = store.readResult(runId);
   ctx.emit({
     ...status,
-    alive: ownerAlive(status),
     progress,
     result: options.full ? publicResult(result) : summaryResult(result),
     projectVerification: store.readVerification(runId),
   });
   return 0;
+}
+
+async function controlText(stdin) {
+  const invalid = () => new BridgeError("Provide non-empty, non-secret text on stdin (up to 8192 UTF-8 bytes).", { kind: "usage" });
+  let text = "";
+  stdin.setEncoding("utf8");
+  for await (const chunk of stdin) {
+    text += chunk;
+    if (Buffer.byteLength(text) > MAX_INPUT_BYTES + 2) throw invalid();
+  }
+  text = text.replace(/\r?\n$/, "");
+  if (!validText(text)) throw invalid();
+  return text;
+}
+
+function commandControl(command) {
+  return async (argv, ctx) => {
+    const needsText = command === "answer" || command === "steer";
+    const args = argv.filter((arg) => arg !== "--compact" && arg !== "--debug");
+    if (needsText && args.at(-1) === "-") args.pop();
+    const [runId, id] = args;
+    // Never echo rejected argv. A caller may have mistakenly put private input there.
+    if (args.length !== (command === "steer" ? 1 : 2) || !isRunId(runId) || (id !== undefined && !/^[a-f0-9-]{36}$/.test(id))) {
+      throw new BridgeError(`Invalid arguments for ${command}. Supply explicit ids from status and pass text only on stdin.`, { kind: "usage" });
+    }
+    const store = storeFor(ctx.env);
+    if (!store.exists(runId)) return notFound(ctx, runId);
+    const status = statusOf(store, runId);
+    try {
+      if (status.runId !== runId || !status.interactive || !status.controlActive || !status.turnId ||
+          !status.sessionId || FINAL_STATES.includes(status.state) || store.readResult(runId) || !ownerAlive(status)) {
+        throw new BridgeError("No active interactive turn for this run.", { kind: "inactive-turn" });
+      }
+      const route = routeOf(status);
+      const text = needsText ? await controlText(ctx.stdin) : undefined;
+      const reply = await sendControl({ ...route, command, id, text });
+      if (!reply.ok) throw new BridgeError(`Control request failed (${reply.reason}). Check status before taking further action.`, { kind: reply.reason });
+      ctx.emit({ ok: true, ...route, command, id, opId: reply.opId, status: reply.status });
+      return 0;
+    } catch (error) {
+      const document = errorDocument(error, { runId });
+      ctx.emit(document);
+      return document.exitCode;
+    }
+  };
 }
 
 /** Independent, caller-selected verification. Never run text supplied by the model as a command. */
@@ -525,6 +597,7 @@ async function commandStop(argv, ctx) {
     // Also false for a pid another process has by now: that one is never signalled.
     const result = store.readResult(runId);
     if (result) return deliver(ctx, result);
+    if (status.interactive) cleanLostControl(runId);
     const document = errorDocument(
       new Error(`Run ${runId} is not running (state: ${status.state}) and has no result.`),
       { runId },
@@ -565,6 +638,7 @@ async function commandStop(argv, ctx) {
     ? `Run ${runId} did not stop within ${Math.round(STOP_GRACE_MS / 1000)} s and was killed.`
     : `Run ${runId} was asked to stop, and its worker exited without writing a result.`;
   const document = errorDocument(new Error(message), { kind: "stopped", exitCode: EXIT.stopped, runId });
+  if (status.interactive) cleanLostControl(runId);
   finalizeRun(store, runId, document);
   ctx.emit(document);
   return document.exitCode;
@@ -588,7 +662,7 @@ async function commandShow(argv, ctx) {
     return 0;
   }
   const status = statusOf(store, runId);
-  ctx.emit({ ...status, alive: ownerAlive(status), result: null });
+  ctx.emit({ ...await liveStatus(store, runId, status), result: null });
   return 0;
 }
 
@@ -617,6 +691,10 @@ const COMMANDS = {
   start: commandStart,
   wait: commandWait,
   status: commandStatus,
+  answer: commandControl("answer"),
+  approve: commandControl("approve"),
+  deny: commandControl("deny"),
+  steer: commandControl("steer"),
   verify: commandVerify,
   log: commandLog,
   stop: commandStop,

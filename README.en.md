@@ -27,7 +27,7 @@ codex app-server (<codex> app-server, JSON-RPC 2.0 over stdio)
 measure the working directory again → the result document (one JSON on stdout)
 ```
 
-The protocol goes both ways. A request from the app-server waits for ever when nobody answers it, so the bridge has one fixed answer for each kind of request. A request it does not implement gets an error, and its name goes into the result.
+The protocol goes both ways. The bridge uses its unattended policy by default. With `--interactive`, the caller can answer questions, decide approvals and send more instructions during the same turn. A request it does not implement gets an error, and its name goes into the result.
 
 There are things it does not do:
 
@@ -93,7 +93,7 @@ Rules for an agent:
 
 - Exit code `0` with `ok: true` says only that the turn ended normally. The exit code is also `0` when the agent says it cannot do something, when one step was refused, and when its question got no answer. Always read `warnings`, and check `toolCalls` and `fileChanges` against what the task asked for. Do not judge by the wording of `response`.
 - Use `start` and `wait` for a task that can exceed your shell's timeout. Do not let `run` block your shell.
-- Keep one line of work in one thread. Use `--session` to ask a follow-up question, and start a new thread for a new topic.
+- Keep one line of work in one thread. Use `steer` during an interactive turn, `--session` for a follow-up after it ends, and a new thread for a new topic.
 - The default mode for a new thread is `guarded`, which works inside the sandbox. Each approval request that reaches the bridge is approved by default and recorded in `permissions[]` and `warnings`. Pass that record on to the user. Use `--mode plan` when you want only a plan.
 - A mode does not stay with a thread, plan mode excepted. A continued run without `--mode` runs as `guarded`, whatever the last run had.
 - Plan mode stays with the thread. When you continue a plan thread without `--mode`, it still produces only a plan. To have it change files, pass `--mode guarded`.
@@ -107,7 +107,11 @@ Rules for an agent:
 | `run [text] [options]` | Runs a task, waits for the end, and prints the result |
 | `start [text] [options]` | Runs a task in the background and returns `runId` at once, with the commands that come next |
 | `wait [runId] [--timeout S]` | Waits for a background task and prints the result. Without a runId it takes the latest run |
-| `status [runId] [--full]` | Current state, last 15 progress lines, observed subagents and bounded result; use `--full` for the old full result |
+| `status [runId] [--full]` | Current state, `pending` requests for interactive runs, last 15 progress lines, observed subagents and bounded result. Use `--full` for the old full result |
+| `answer <runId> <questionId> [-]` | Reads plain text from stdin to answer one question in `pending` |
+| `approve <runId> <approvalId>` | Approves the specified command or patch once. A permission grant lasts at most until this turn ends |
+| `deny <runId> <approvalId>` | Refuses the specified request |
+| `steer <runId> [-]` | Reads plain text from stdin to give the active turn more instructions |
 | `verify <runId> [--timeout S] -- <program> [args...]` | Execute a caller-specified project gate in the finished run workspace without a model; record its independent outcome |
 | `log [runId] [--follow] [--tail N]` | Shows progress as plain text. `--follow` keeps following until the run ends |
 | `stop [runId]` | Stops the task. If the task ended before `stop` arrived, `stop` prints the task's own result and does not relabel it as "stopped". When the process that ran the task is already gone, `stop` signals no process, not even one that has taken over its pid |
@@ -125,10 +129,12 @@ Options of `run` and `start`:
 | `--session <id>` | Continues an existing thread instead of creating one. The id is the `sessionId` of a result. `codex-bridge sessions` lists them |
 | `--model <id>` | The model id as Codex names it. The default is the model configured in your Codex |
 | `--thought-level <level>` | The reasoning level, one the model takes. The default is the level Codex gives that model |
-| `--permission-policy <allow\|deny>` | How to answer the approval requests that reach the bridge. The default is `allow` |
+| `--permission-policy <allow\|deny>` | How to answer approval requests that reach the unattended bridge. The default is `allow` |
+| `--interactive` | Enables local control. Waits for the caller to answer blocking questions and decide approvals. Cannot be combined with `--permission-policy` |
+| `--interaction-timeout <sec>` | Only with `--interactive`. Seconds to wait per request, 300 by default. Must be greater than 0 and at most 86400 |
 | `--approvals-reviewer <user\|auto_review\|guardian_subagent>` | Who looks at approval requests first. By default it is not sent, and the `approvals_reviewer` of your Codex stays |
 | `--timeout <sec>` | Stops the task after the timeout. `0` means no limit, and it is the default. It can be a decimal |
-| `--record-wire` | Writes the protocol frames to `wire.ndjson` for debugging. Account identifiers become `<redacted>`. The format is in [docs/result.md](docs/result.md) |
+| `--record-wire` | Writes protocol frames to `wire.ndjson` for debugging. Account identifiers become `<redacted>`. Interactive runs record only frame metadata. See [docs/result.md](docs/result.md) |
 | `--quiet` | Prints no progress to stderr |
 | `--compact` | Prints the JSON on one line |
 | `--debug` | Prints a stack trace to stderr when a command throws |
@@ -151,6 +157,34 @@ By default, `status` has a bounded `result` with the execution outcome, error an
 
 A normally completed model turn does not prove the project passed verification. The `projectVerification.state` in `status` is initially `not_run`; explicitly invoke `verify <runId> -- npm test` to record an independent `passed` or `failed` outcome. `verify` executes only the caller-specified program and arguments, without shell interpolation or automatically running model-generated commands. It runs with caller permissions: use only a trusted project and command, and do not pass secrets. The verification log is stored separately from the original model result, and proves only the exit outcome of that command, not other checks.
 
+### Interacting during a turn
+
+This section describes the bridge code and tests with the fake app-server. It has not been tested against a real Codex. Replace `$runId` below with the `runId` returned by `start`. You can also control a foreground `run --interactive` from another terminal. It prints its run id to stderr unless you pass `--quiet`. Use `list` to check the id and working directory.
+
+```bash
+codex-bridge start "Inspect the tests without edits. Ask which area to focus on before planning." --cwd ~/code/my-repo --mode plan --interactive --approvals-reviewer user
+codex-bridge status "$runId"
+```
+
+Check `kind`, `threadId`, `turnId`, `expiresAt` and the request details in `pending[]`. Use the selected entry's `id` as `questionId` or `approvalId`. Pick the commands you need below. All controls require an explicit `runId`.
+
+```bash
+printf '%s\n' 'Focus on login tests' | codex-bridge answer "$runId" "$questionId"
+codex-bridge deny "$runId" "$approvalId"
+printf '%s\n' 'List missing boundary cases' | codex-bridge steer "$runId"
+codex-bridge wait "$runId"
+```
+
+- `userInput` is a blocking question. The run enters `waiting_for_input`. Answer each question of a batch separately. With `status: "staged"`, the process holds the answer in memory. It replies to the original request once the batch is complete. `status: "sent"` means the bridge sent the reply.
+- `approval` puts the run in `waiting_for_approval`. This state takes priority if a blocking question is also pending. Check each tool, command, path and permission scope. Use `approve` only with explicit authorization. The bridge handles only the requests that reach it. Rules, hooks and the automatic reviewer can decide first.
+- An `asyncQuestion` is a notification. The run can stay `running`. Like `steer`, `answer` for such a question sends one `turn/steer` to the active turn. `status: "accepted"` confirms only that the server returned a matching turn id. Check the final result to see what the model did. The command fails if the server lacks support, refuses or gives no matching acknowledgement. The bridge never retries or starts another turn.
+
+When a blocking question or approval expires, the bridge grants no permission and asks to interrupt the turn. An expired asynchronous question just leaves the pending list. The task's `--timeout` keeps counting while it waits. `wait --timeout` limits only that query.
+
+A control command prints one JSON document on stdout. `ok: true` confirms only the stage shown by `status`. You cannot answer an entry from another run, one already handled or one that expired. On failure or missing acknowledgement, check `status` before acting and avoid automatic retries. Use `wait` for the task result.
+
+Control uses a local Unix socket restricted to the owner. Other processes running as that user can also control the task. Enable this only in a trusted environment. Send ordinary text via stdin only, up to 8192 UTF-8 bytes. Never supply passwords, tokens or other secrets. The bridge does not support questions marked secret, and Codex may retain input in its own thread history.
+
 ### Exit codes
 
 | Code | Meaning | What to do |
@@ -159,13 +193,13 @@ A normally completed model turn does not prove the project passed verification. 
 | `1` | The task failed. The turn itself failed (`error.code` is Codex's word), the thread could not be continued (`error.kind: "resume-failed"`), the app-server exited in the middle (`agent-exit`), or the background process was lost (`worker-lost`) | Read `error`. Ask a follow-up question with `--session`, or retry in a new thread |
 | `2` | Usage error in an argument, a directory, or the task text | Read `error.message` and fix the command. `run` and `start` both check before starting anything: Codex does not start, and no run record is left |
 | `3` | Environment problem. codex was not found | Run `doctor` |
-| `4` | Timeout. The task's `--timeout` ran out and the turn was stopped, `state: "timeout"`. Or `wait --timeout` ran out and the run goes on | Read `response` first. It may already be a complete answer. Then raise `--timeout`, or use `start` + `wait` |
+| `4` | Timeout. A turn interrupted by a task or blocking request timeout has `state: "timeout"`. When `wait --timeout` runs out, the run goes on | Read `response` first. It may already be a complete answer. After a query timeout you can call `wait` again |
 | `5` | Stopped by hand, `state: "stopped"` | Nothing to do |
 | `6` | The runId was not found | Use `list` |
 
 There is one code outside the table. When the launcher finds no Node.js, it prints one sentence on stderr only and exits with `127`.
 
-`4` and `5` mean that the task was really stopped. A stop request (`stop`, Ctrl-C, SIGTERM, or `--timeout` running out) can arrive after the turn has ended and while the bridge is still finishing. The report and the exit code are then the task's own. They are not changed to `timeout` or `stopped`.
+In the task result, `4` and `5` mean that the task was stopped. A stop request can arrive after the turn has ended and while the bridge is still finishing. The report and the exit code are then the task's own. They are not changed to `timeout` or `stopped`.
 
 ### The result document
 
@@ -252,8 +286,8 @@ There is one code outside the table. When the launcher finds no Node.js, it prin
 | `permissionMode`, `planMode`, `effectiveMode` | The mode name that matches the thread's settings, whether this turn ran in plan mode, and the mode that was in effect. Use `effectiveMode` to decide. `guarded` and `edit` are one setting to Codex, and the name reported is the one you asked for |
 | `approvalPolicy`, `approvalsReviewer`, `sandbox` | The approval policy, the reviewer, and the sandbox as the thread reported them |
 | `model` | The model and reasoning level this turn used, `{providerId, modelId, options: {reasoningLevel}}`. Without `--model` it is the model configured in your Codex |
-| `permissions[]` | Every approval request that reached the bridge and the bridge's answer, and each decision of Codex's own reviewer. `decidedBy` is `policy:allow`, `policy:deny`, `hook`, or `codex:auto_review` |
-| `questions[]` | The agent's questions and how each one ended |
+| `permissions[]` | Every approval request that reached the bridge and the bridge's answer, and each decision of Codex's own reviewer. `decidedBy` gives the source, for example `policy:allow`, `policy:deny`, `hook`, `interactive`, or `codex:auto_review` |
+| `questions[]` | The agent's questions and how each one ended. Interactive runs distinguish `answered` on a blocking question from `steer_accepted` on an asynchronous one |
 | `warnings` | Notes that did not stop the task but change how you should read the run. Read them first when the task did not get done. They record the approvals the policy allowed and refused, Codex's own warnings and retries, the note for a reviewer that is not `user`, the note for a continued plan thread, and what was noted while the working directory was measured |
 | `credentialSources` | The login this turn's model requests went through: `["login"]` is a ChatGPT account, and `["api-key"]` is an API key. It is `[]` when the turn made no model request or nobody is signed in |
 | `hostRequestsNotServed` | Requests the app-server sent that the bridge does not implement. See "Known limits" in [docs/troubleshooting.md](docs/troubleshooting.md) |
@@ -266,7 +300,7 @@ Usage errors, environment problems, and a missing run all happen before a task s
 
 ### Default behavior without a person present
 
-Nobody sits in front of a task that the bridge starts to click "Allow". Wherever the desktop app shows a dialog, the bridge has one fixed default.
+These defaults apply when you omit `--interactive`.
 
 | `--mode` | Approval policy | Sandbox | What the agent can do | Do approval requests reach the bridge? |
 |---|---|---|---|---|
@@ -311,7 +345,7 @@ One run is one turn in one thread. Codex keeps the thread on disk (measured on 0
 
 A new thread has no name, so `title` is an empty string. In a continued run, `title` is the thread's name, or its first message when it has no name.
 
-Do not continue a thread that is running in the desktop app. The source gives no guarantee that two processes can drive one thread at the same time.
+Do not continue a thread still running in the desktop app or the bridge. The source gives no guarantee that two processes can drive one thread at the same time.
 
 ### Subagents
 
@@ -389,7 +423,7 @@ console.log(result.response);
 
 The package is not published to npm. To use the name in another project, install it from the checkout: run `npm install <checkout directory>` in that project. It writes `codex-bridge` as a `file:` dependency and links `node_modules` to the checkout. Measured on 2026-12-12: after that, `import { runTask } from "codex-bridge"` works, `node_modules/.bin/codex-bridge` works too, and nothing was written into the checkout.
 
-`runTask` returns the same document that the command line prints, with one more field, `transcript`, and without `files`. Its options have the same names and meanings as on the command line. The details of the options and the errors are in [docs/development.md](docs/development.md).
+`runTask` returns the same document that the command line prints, with one more field, `transcript`, and without `files`. The options `--interactive` and `--interaction-timeout` are for the CLI. The library uses `onPermission` and `onUserInput` for approvals and questions. The details of the options and the errors are in [docs/development.md](docs/development.md).
 
 ## Documentation
 

@@ -141,9 +141,10 @@ function permissionModeOf(thread, { asked, planMode }) {
  * One warning for a thread whose approvals Codex's own reviewer looks at first. The bridge's policy is asked
  * only for what that reviewer leaves open, so `--permission-policy` decides less than it seems to.
  */
-function reviewerWarning(approvalsReviewer) {
+function reviewerWarning(approvalsReviewer, interactive) {
   // A thread that says nothing about its reviewer was not said to have another one.
   if (approvalsReviewer == null || approvalsReviewer === "user") return null;
+  if (interactive) return "Codex's configured reviewer can decide approvals before they reach the bridge. Use --approvals-reviewer user to request human review.";
   return (
     `Unattended run: this thread's approvalsReviewer is "${approvalsReviewer}", so Codex's own reviewer decides the approval requests it has a verdict for, and the bridge is asked for none of them. ` +
     "--permission-policy and permissions[] cover only the requests that reviewer leaves open. " +
@@ -166,8 +167,9 @@ function reviewerWarning(approvalsReviewer) {
  * thread that cannot be resumed ("resume-failed"), and when the server goes away before the turn ends
  * ("agent-exit"). A turn that fails resolves with `ok: false`.
  */
-export async function executeTask(request, { env = process.env, home = homedir(), onEvent = () => {}, signal, io = {} } = {}) {
+export async function executeTask(request, { env = process.env, home = homedir(), onEvent = () => {}, signal, io = {}, control } = {}) {
   const validated = validateRequest(request);
+  if (validated.interactive && !control) throw new BridgeError("Interactive runs require a CLI owner.", { kind: "usage" });
   const events = (type, data) => onEvent(type, data);
 
   // The order matters. The directory is measured before anything this run starts can change it, and the
@@ -184,6 +186,7 @@ export async function executeTask(request, { env = process.env, home = homedir()
       version: VERSION,
       onEvent: events,
       recordWire: validated.recordWire === true,
+      interactive: Boolean(control),
     });
   const open = (client, mode) =>
     openThread(client, {
@@ -226,7 +229,7 @@ export async function executeTask(request, { env = process.env, home = homedir()
       thread = await open(client, "plan");
     }
     for (const note of thread.notes) events("warning", { message: note });
-    reviewer = reviewerWarning(thread.approvalsReviewer);
+    reviewer = reviewerWarning(thread.approvalsReviewer, control);
     if (reviewer) events("warning", { message: reviewer });
 
     // Plan is a mode of the turn and of the thread (docs/protocol.md §6). This run asked for it, or the
@@ -271,6 +274,7 @@ export async function executeTask(request, { env = process.env, home = homedir()
       stopGraceMs: io.stopGraceMs,
       signal,
       policy: host,
+      control,
       record,
       onEvent: events,
     });

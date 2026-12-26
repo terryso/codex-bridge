@@ -1,0 +1,285 @@
+// CLI integration, including separate clients, the detached worker and a real stdio pipe to the fake.
+// Nothing in this suite uses a Codex installation or the user's registry.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { fakeEnvironment, insistOnFake } from "../fixtures/insist-on-fake.mjs";
+
+const BIN = fileURLToPath(new URL("../../bin/codex-bridge", import.meta.url));
+
+function invoke(env, cwd, args, input) {
+  insistOnFake(env);
+  return new Promise((resolve, reject) => {
+    const child = execFile(BIN, args, { env, cwd, timeout: 20_000 }, (error, stdout, stderr) => {
+      if (error && !Number.isInteger(error.code)) return reject(error);
+      resolve({ code: error?.code ?? 0, stdout, stderr });
+    });
+    child.stdin.on("error", (error) => {
+      if (error.code !== "EPIPE") reject(error);
+    });
+    child.stdin.end(input);
+  });
+}
+
+function sandbox(t, { capture = true } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "codex-bridge-controls-"));
+  const cwd = join(root, "workspace");
+  mkdirSync(cwd);
+  const env = fakeEnvironment({
+    HOME: root, CODEX_APP: join(root, "missing.app"), CODEX_BRIDGE_NODE: process.execPath,
+    CODEX_BRIDGE_HOME: join(root, "records"), TMPDIR: tmpdir(),
+    FAKE_CODEX_ACCOUNT: "test-783@example.invalid,user-95013",
+    ...(capture ? { FAKE_CODEX_LOG: join(root, "received.ndjson") } : {}),
+  });
+  const outputs = [];
+  const live = new Set();
+  async function cli(args, input, expected = 0) {
+    const { code, stdout, stderr } = await invoke(env, cwd, args, input);
+    outputs.push(stdout, stderr);
+    const doc = JSON.parse(stdout); // A progress line or a second JSON document breaks this.
+    if (expected === "refused") assert.notEqual(code, 0, stdout);
+    else if (expected === "race") assert.equal(doc.ok, code === 0);
+    else assert.equal(code, expected, stderr || stdout);
+    if (code) assert.equal(doc.ok, false);
+    if (args[0] === "start" && !code) live.add(doc.runId);
+    if (args[0] === "stop" || (args[0] === "wait" && code === 0)) live.delete(doc.runId);
+    return doc;
+  }
+  t.after(async () => {
+    // Ask only this test's own runs to stop, even when an assertion failed halfway through.
+    for (const id of live) await invoke(env, cwd, ["stop", id]);
+    rmSync(root, { recursive: true, force: true });
+  });
+  const start = (scenario, ...options) => cli(["start", "scenario:" + scenario, "--interactive", "--timeout", "30", ...options]);
+  async function status(id, ready = () => true) {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      if (!id) {
+        id = (await cli(["list"])).runs[0]?.runId;
+        if (id) live.add(id);
+      }
+      if (id) {
+        const current = await cli(["status", id]);
+        if (ready(current)) return current;
+        if (current.result || Date.now() > deadline) assert.fail("unexpected status " + JSON.stringify(current));
+      }
+      if (Date.now() > deadline) assert.fail("no running task");
+      await sleep(30);
+    }
+  }
+  const frames = () => readFileSync(env.FAKE_CODEX_LOG, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  function checkPrivate(runId, ...markers) {
+    const dir = join(env.CODEX_BRIDGE_HOME, "runs", runId);
+    const files = readdirSync(dir, { withFileTypes: true }).filter((file) => file.isFile());
+    const text = [...outputs, ...files.map((file) => readFileSync(join(dir, file.name), "utf8"))].join("\n");
+    for (const marker of [...env.FAKE_CODEX_ACCOUNT.split(","), ...markers]) {
+      assert.equal(text.includes(marker), false, "control or account data appeared in CLI output or records");
+    }
+  }
+  return { cli, start, status, frames, checkPrivate };
+}
+
+const pending = (count) => (s) => s.pending?.length === count && Boolean(s.turnId);
+
+test("run keeps one RPC open until the last answer, including concurrent duplicate answers", async (t) => {
+  const { cli, status, frames, checkPrivate } = sandbox(t);
+  const running = cli(["run", "scenario:user-input", "--interactive", "--record-wire", "--timeout", "30"]);
+  const s = await status(null, pending(2));
+  const { runId, sessionId, turnId } = s;
+  assert.equal(s.state, "waiting_for_input");
+  const name = s.pending.find((item) => /named/.test(item.question));
+  const runner = s.pending.find((item) => /runner/.test(item.question));
+  for (const item of [name, runner]) {
+    assert.deepEqual([item.kind, item.threadId, item.turnId], ["userInput", sessionId, turnId]);
+    assert.ok(Date.parse(item.expiresAt) > Date.now());
+  }
+  assert.deepEqual((await status(runId)).pending, s.pending);
+  await cli(["approve", runId, name.id], undefined, "refused");
+  await cli(["answer", runId, "bogus"], "no", "refused");
+  await cli(["answer", runId, name.id], "   ", "refused");
+  const race = await Promise.all([1, 2].map(() => cli(["answer", runId, runner.id], "pytest", "race")));
+  assert.deepEqual(race.map((doc) => doc.ok).sort(), [false, true]);
+  assert.equal(race.find((doc) => doc.ok).status, "staged");
+  assert.deepEqual((await status(runId)).pending.map((item) => item.id), [name.id]);
+  assert.equal(frames().some((frame) => frame.result?.answers), false);
+  const ack = await cli(["answer", runId, name.id, "-"], "chosen-457.py");
+  assert.deepEqual([ack.ok, ack.runId, ack.turnId, ack.status], [true, runId, turnId, "sent"]);
+  const result = await running;
+  assert.deepEqual([result.runId, result.sessionId, result.turnId, result.turnCount], [runId, sessionId, turnId, 1]);
+  assert.equal(result.questions[0].resolution, "answered");
+  assert.deepEqual(frames().filter((frame) => frame.result?.answers).map(({ id, result }) => [id, result.answers]), [
+    [0, { runner: { answers: ["pytest"] }, name: { answers: ["chosen-457.py"] } }],
+  ]);
+  assert.equal(frames().filter((frame) => frame.method === "turn/start").length, 1);
+  await cli(["answer", runId, name.id], "too late", "refused");
+  assert.deepEqual((await status(runId)).pending, []);
+  checkPrivate(runId, "chosen-457.py");
+});
+
+test("start routes simultaneous requests by run, thread, turn, request and command kind", async (t) => {
+  const { cli, start, status, frames } = sandbox(t);
+  const { runId } = await start("parallel");
+  const s = await status(runId, pending(2));
+  assert.equal(s.state, "waiting_for_approval");
+  const approval = s.pending.find((item) => item.kind === "approval");
+  const question = s.pending.find((item) => item.kind === "userInput");
+  assert.deepEqual([approval.toolName, approval.command, question.question], ["shell", "pwd", "Which file?"]);
+  const other = await start("approval");
+  const otherApproval = (await status(other.runId, pending(1))).pending[0];
+  await cli(["approve", other.runId, approval.id], undefined, "refused");
+  await cli(["answer", runId, approval.id], "allow", "refused");
+  const race = await Promise.all(["approve", "deny"].map((cmd) => cli([cmd, runId, approval.id], undefined, "race")));
+  assert.deepEqual(race.map((doc) => doc.ok).sort(), [false, true]);
+  assert.equal(race.find((doc) => doc.ok).status, "sent");
+  assert.equal((await status(runId, pending(1))).state, "waiting_for_input");
+  await cli(["answer", runId, question.id], "notes.txt");
+  const result = await cli(["wait", runId]);
+  const decision = race[0].ok ? "allow" : "deny";
+  assert.ok(result.permissions.some((entry) => entry.command === "pwd" && entry.decision === decision && entry.decidedBy === "interactive"));
+  assert.deepEqual(frames().filter((frame) => frame.result?.decision === "accept").map((frame) => frame.id), decision === "allow" ? [3] : []);
+  assert.deepEqual(frames().filter((frame) => frame.result?.answers).map((frame) => frame.id), [2]);
+  assert.equal((await cli(["approve", other.runId, otherApproval.id])).status, "sent");
+  assert.equal((await cli(["wait", other.runId])).permissions[0].decision, "allow");
+  assert.deepEqual(frames().at(-1).result, { decision: "accept" });
+});
+
+test("permission grants have turn scope only and a refused patch stays refused", async (t) => {
+  const { cli, start, status, frames } = sandbox(t);
+  const profile = await start("permissions");
+  const [permission] = (await status(profile.runId, pending(1))).pending;
+  assert.equal(permission.permissions.network.enabled, true);
+  await cli(["approve", profile.runId, permission.id]);
+  await cli(["wait", profile.runId]);
+  assert.deepEqual(frames().at(-1).result, { scope: "turn", permissions: permission.permissions });
+  const patch = await start("file-change-approval");
+  const [change] = (await status(patch.runId, pending(1))).pending;
+  assert.equal(change.toolName, "apply_patch");
+  await cli(["deny", patch.runId, change.id]);
+  const result = await cli(["wait", patch.runId]);
+  assert.equal(result.permissions[0].decision, "deny");
+  assert.deepEqual(frames().at(-1).result, { decision: "decline" });
+});
+
+test("serverRequest/resolved withdraws only the matching pending question", async (t) => {
+  const { cli, start, status } = sandbox(t);
+  const { runId } = await start("parallel cancel");
+  const s = await status(runId, pending(2));
+  const approval = s.pending.find((item) => item.kind === "approval");
+  const question = s.pending.find((item) => item.kind === "userInput");
+  await cli(["deny", runId, approval.id]);
+  assert.equal((await status(runId, pending(0))).state, "running");
+  await cli(["answer", runId, question.id], "withdrawn", "refused");
+  await cli(["stop", runId], undefined, 5);
+});
+
+test("a wait deadline leaves approval open, its own deadline interrupts without granting", async (t) => {
+  const { cli, start, status, frames } = sandbox(t);
+  const { runId } = await start("approval", "--interaction-timeout", "2");
+  const [approval] = (await status(runId, pending(1))).pending;
+  await cli(["wait", runId, "--timeout", "0.01"], undefined, 4);
+  assert.equal((await status(runId)).state, "waiting_for_approval");
+  const result = await cli(["wait", runId], undefined, 4);
+  assert.equal(result.stopReason, "timeout");
+  await cli(["approve", runId, approval.id], undefined, "refused");
+  assert.equal(frames().filter((frame) => frame.method === "turn/interrupt").length, 1);
+  assert.equal(frames().some((frame) => frame.result?.decision === "accept"), false);
+  assert.deepEqual((await status(runId)).pending, []);
+});
+
+test("stop and task timeout discard partially answered requests", async (t) => {
+  const { cli, start, status, frames, checkPrivate } = sandbox(t);
+  const { runId } = await start("user-input", "--record-wire");
+  const questions = (await status(runId, pending(2))).pending;
+  const first = questions.find((item) => /named/.test(item.question));
+  const second = questions.find((item) => /runner/.test(item.question));
+  await cli(["answer", runId, first.id], "partial-449");
+  await cli(["stop", runId], undefined, 5);
+  await cli(["answer", runId, second.id], "too late", "refused");
+  assert.deepEqual((await status(runId)).pending, []);
+  checkPrivate(runId, "partial-449");
+  const result = await cli(["run", "scenario:user-input", "--interactive", "--timeout", "0.4"], undefined, 4);
+  assert.equal(result.stopReason, "timeout");
+  assert.equal(frames().filter((frame) => frame.method === "turn/interrupt").length, 2);
+});
+
+test("a dead worker cannot receive approvals or leave actionable pending entries", async (t) => {
+  const { cli, start, status } = sandbox(t);
+  const { runId, pid } = await start("approval");
+  const s = await status(runId, pending(1));
+  assert.equal(s.pid, pid);
+  process.kill(pid, "SIGKILL");
+  const lost = await status(runId, (s) => !s.alive);
+  assert.deepEqual(lost.pending, []);
+  await cli(["approve", runId, s.pending[0].id], undefined, "refused");
+  assert.equal((await cli(["wait", runId], undefined, 1)).error.kind, "worker-lost");
+});
+
+test("an async question accepts a steer, never a reverse RPC or a new turn", async (t) => {
+  const { cli, start, status, frames, checkPrivate } = sandbox(t);
+  const { runId } = await start("hang-question", "--record-wire");
+  const s = await status(runId, pending(1));
+  assert.equal(s.state, "running");
+  const [question] = s.pending;
+  assert.equal(question.kind, "asyncQuestion");
+  const ack = await cli(["answer", runId, question.id], "choice-239");
+  assert.deepEqual([ack.ok, ack.runId, ack.turnId, ack.status], [true, runId, s.turnId, "accepted"]);
+  await cli(["answer", runId, question.id], "duplicate", "refused");
+  assert.deepEqual((await status(runId)).pending, []);
+  assert.equal((await cli(["steer", runId], "clarify-506")).status, "accepted");
+  const result = await cli(["stop", runId], undefined, 5);
+  assert.equal(result.questions[0].resolution, "steer_accepted");
+  const calls = frames().filter((frame) => frame.method === "turn/steer");
+  assert.equal(calls.length, 2);
+  for (const [i, { params }] of calls.entries()) {
+    assert.deepEqual([params.threadId, params.expectedTurnId], [s.sessionId, s.turnId]);
+    assert.equal(params.input[0].type, "text");
+    assert.ok(params.input[0].text.includes(["choice-239", "clarify-506"][i]));
+    assert.deepEqual(params.input[0].text_elements, []);
+  }
+  assert.equal(frames().filter((frame) => frame.method === "turn/start").length, 1);
+  assert.equal(frames().some((frame) => frame.result?.answers), false);
+  checkPrivate(runId, "choice-239", "clarify-506");
+});
+
+test("steer requires a matching ack before completion and never retries", async (t) => {
+  const { cli, start, status, frames, checkPrivate } = sandbox(t);
+  for (const mode of ["", "late", "reject", "unsupported", "mismatch"]) {
+    const { runId } = await start("steer " + mode, "--record-wire");
+    const s = await status(runId, pending(0));
+    const ack = await cli(["steer", runId, "-"], "note-126", mode ? "refused" : 0);
+    if (!mode) assert.deepEqual([ack.ok, ack.status, ack.turnId], [true, "accepted", s.turnId]);
+    if (mode && mode !== "late") await cli(["stop", runId], undefined, 5);
+    else await cli(["wait", runId]);
+    await cli(["steer", runId], "too late", "refused");
+    checkPrivate(runId, "note-126");
+  }
+  assert.equal(frames().filter((frame) => frame.method === "turn/steer").length, 5);
+});
+
+test("secret inputs are unsupported and never recorded, even with --record-wire", async (t) => {
+  const { cli, checkPrivate } = sandbox(t, { capture: false });
+  const result = await cli(["run", "scenario:secret-input", "--interactive", "--record-wire", "--timeout", "5"]);
+  assert.equal(result.questions[0].resolution, "unsupported");
+  checkPrivate(result.runId, "secret-question-81293");
+});
+
+test("control requires explicit opt-in and never changes unattended policy", async (t) => {
+  const { cli, status } = sandbox(t);
+  for (const args of [
+    ["run", "task", "--interaction-timeout", "4"],
+    ["start", "task", "--interactive", "--interaction-timeout", "0"],
+    ["run", "task", "--interactive", "--permission-policy", "allow"],
+    ["approve"], ["steer"], ["answer", "../x", "y"],
+  ]) await cli(args, undefined, "refused");
+  assert.equal((await cli(["run", "scenario:approval"])).permissions[0].decidedBy, "policy:allow");
+  assert.equal((await cli(["run", "scenario:user-input"])).questions[0].resolution, "unanswered");
+  const { runId } = await cli(["start", "scenario:hang", "--timeout", "30"]);
+  await status(runId, (s) => Boolean(s.turnId));
+  await cli(["steer", runId], "not interactive", "refused");
+  await cli(["stop", runId], undefined, 5);
+});

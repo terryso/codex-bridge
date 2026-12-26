@@ -4,10 +4,9 @@
 
 import { appendFileSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { executeTask } from "./bridge.js";
+import { executeOwned } from "./owner.js";
 import { RunStore, bridgeHome, isRunId } from "./runs.js";
 import { createReporter } from "./reporter.js";
-import { errorDocument } from "./result.js";
 
 export async function runWorker(runId, { env = process.env } = {}) {
   const store = new RunStore({ home: bridgeHome(env) });
@@ -37,12 +36,7 @@ export async function runWorker(runId, { env = process.env } = {}) {
     appendWire: request.recordWire ? (line) => appendFileSync(wirePath, line, { mode: 0o600 }) : undefined,
   });
 
-  let result;
-  try {
-    result = await executeTask(request, { env, onEvent: reporter.onEvent, signal: controller.signal });
-  } catch (error) {
-    result = errorDocument(error, { runId });
-  }
+  const result = await executeOwned(request, store, { env, onEvent: reporter.onEvent, signal: controller.signal });
   reporter.finish(result);
   result.files = store.files(runId);
   store.writeResult(runId, result);

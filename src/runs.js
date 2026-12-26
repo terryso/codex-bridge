@@ -7,7 +7,7 @@
 //   worker.log     human-readable progress + agent stderr
 //
 // A background task is just a detached worker process owning such a directory, so `wait`,
-// `status`, `log` and `stop` only need the filesystem — no daemon, socket or port.
+// `log` and `stop` only need the filesystem. Interactive details come from the live owner.
 
 import {
   appendFileSync,
@@ -146,6 +146,7 @@ export class RunStore {
       runId,
       state: "starting",
       pid: null,
+      ...(request.interactive ? { interactive: true, controlActive: false, pending: [] } : {}),
       sessionId: null,
       cwd: request.cwd,
       mode: request.mode ?? null,
@@ -171,12 +172,17 @@ export class RunStore {
     };
   }
 
+  launcherPid(runId, pid) {
+    // A launcher read/modify/write could replace a waiting or finished state
+    // with an earlier snapshot. Only the owner writes live lifecycle changes.
+    writeJsonAtomic(this.path(runId, "launcher.json"), { pid });
+  }
+
   updateStatus(runId, patch) {
-    // Lifecycle writes may come from both the launcher and worker. Do not copy the worker-only
-    // activity checkpoint back into this file.
     const current = readJson(this.path(runId, RUN_FILES.status));
     if (!current) return null;
     const next = { ...current, ...patch, updatedAt: this.now().toISOString() };
+    if (current.interactive && next.finishedAt) Object.assign(next, { controlActive: false, pending: [] });
     writeJsonAtomic(this.path(runId, RUN_FILES.status), next);
     return next;
   }
@@ -205,6 +211,7 @@ export class RunStore {
   readStatus(runId) {
     const status = readJson(this.path(runId, RUN_FILES.status));
     if (!status || typeof status !== "object" || Array.isArray(status)) return status;
+    status.pid ??= readJson(this.path(runId, "launcher.json"))?.pid ?? null;
     // Old runs and a worker dying between the append and the checkpoint still have the event log.
     const saved = readJson(this.path(runId, RUN_FILES.activity));
     const activity = saved?.sessionId || status.sessionId ? (saved ?? projectActivity(this.readEvents(runId))) : projectActivity(this.readEvents(runId));

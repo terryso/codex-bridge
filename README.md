@@ -27,7 +27,7 @@ codex app-server（<codex> app-server，JSON-RPC 2.0 over stdio）
 再量一次工作目录 → 结果文档（stdout 里的一个 JSON）
 ```
 
-这个协议是双向的。app-server 发出的请求没有人应答时会一直等下去，所以桥接对每一种请求都有一个确定的应答。没有实现的请求回一个错误，名字记进结果。
+这个协议是双向的。桥接默认按无人值守策略应答。带 `--interactive` 启动时，调用方可以在同一轮里回答问题、决定审批或追加要求。没有实现的请求回一个错误，名字记进结果。
 
 它不做这几件事：
 
@@ -93,7 +93,7 @@ codex-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 
 - 退出码为 `0` 且 `ok: true`，只说明这一轮正常结束。agent 说"做不到"、某一步被拒绝、它提的问题没有人回答时，退出码都是 `0`。每次都读 `warnings`，用 `toolCalls` 和 `fileChanges` 核对任务要的事做了没有，不要只凭 `response` 的措辞下结论。
 - 可能超过 shell 超时时间的任务用 `start` + `wait`，不要让 `run` 阻塞你的 shell。
-- 一个线程只处理一条任务线。需要追问就用 `--session`，换了话题就新开线程。
+- 一个线程只处理一条任务线。交互任务执行中用 `steer` 追加要求，结束后用 `--session` 追问，换了话题就新开线程。
 - 新线程默认是 `guarded`，在沙箱里干活。到达桥接的审批请求默认被批准，并记在 `permissions[]` 和 `warnings` 里，汇报时要告诉用户。只想要方案就用 `--mode plan`。
 - 模式不跟着线程走，plan 除外。续接时不带 `--mode`，这一轮按 `guarded` 跑，不管上一轮带的是什么。
 - plan 跟着线程走。续接一条 plan 线程而不带 `--mode`，它仍然只出计划。要它改文件，带 `--mode guarded`。
@@ -107,7 +107,11 @@ codex-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `run [text] [选项]` | 跑一个任务，等它结束，打印结果 |
 | `start [text] [选项]` | 在后台跑一个任务，立即返回 `runId` 和接下来几条命令 |
 | `wait [runId] [--timeout S]` | 等后台任务结束并打印结果。省略 runId 表示最近一次 |
-| `status [runId] [--full]` | 当前状态、最近 15 行进度、子代理观测以及精简结果；旧版完整结果用 `--full` |
+| `status [runId] [--full]` | 当前状态、交互任务的待办 `pending`、最近 15 行进度、子代理观测及精简结果。旧版完整结果用 `--full` |
+| `answer <runId> <questionId> [-]` | 从 stdin 读纯文本，回答 `pending` 里的一个问题 |
+| `approve <runId> <approvalId>` | 批准指定请求。命令和补丁只批这一次，权限申请最多授予到本轮结束 |
+| `deny <runId> <approvalId>` | 拒绝指定请求 |
+| `steer <runId> [-]` | 从 stdin 读纯文本，给当前活跃轮次追加要求 |
 | `verify <runId> [--timeout S] -- <program> [args...]` | 在已完成运行的工作目录执行调用者明确指定的项目验证命令，不调用模型；独立记录验证结果 |
 | `log [runId] [--follow] [--tail N]` | 以纯文本看进度。`--follow` 跟到运行结束 |
 | `stop [runId]` | 中止任务。任务在 `stop` 到达前已经结束的话，`stop` 直接打印任务自己的结果，不会把结果改成"已中止"。跑这次任务的进程已经不在时，`stop` 不向任何进程发信号，即使它的 pid 已被别的进程占用 |
@@ -125,10 +129,12 @@ codex-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `--session <id>` | 续接已有的线程，不新建。id 是一次结果的 `sessionId`，`codex-bridge sessions` 列出它们 |
 | `--model <id>` | 模型的 id，以 Codex 的叫法为准。默认是你在 Codex 里配置的模型 |
 | `--thought-level <level>` | 思考档位，模型接受的其中一个。默认是 Codex 给这个模型配的档位 |
-| `--permission-policy <allow\|deny>` | 到达桥接的审批请求怎样应答。默认 `allow` |
+| `--permission-policy <allow\|deny>` | 无人值守时怎样应答到达桥接的审批请求。默认 `allow` |
+| `--interactive` | 启用本机交互控制，等待调用方处理阻塞问题和审批。与 `--permission-policy` 互斥 |
+| `--interaction-timeout <sec>` | 仅用于 `--interactive`。每个请求的等待秒数，默认 300，须大于 0 且不超过 86400 |
 | `--approvals-reviewer <user\|auto_review\|guardian_subagent>` | 谁先看审批请求。默认不发，沿用你 Codex 里的 `approvals_reviewer` |
 | `--timeout <sec>` | 超时后中止任务。`0` 表示不限，这是默认值。可以是小数 |
-| `--record-wire` | 把协议报文写到 `wire.ndjson`，供调试。账号标识写成 `<redacted>`。格式见 [docs/result.md](docs/result.md) |
+| `--record-wire` | 把协议报文写到 `wire.ndjson`，供调试。账号标识写成 `<redacted>`。交互模式只记报文元数据。格式见 [docs/result.md](docs/result.md) |
 | `--quiet` | stderr 不输出进度 |
 | `--compact` | JSON 压成一行 |
 | `--debug` | 命令抛出错误时，在 stderr 多打一行堆栈 |
@@ -151,6 +157,34 @@ EOF
 
 模型正常结束不证明项目验证成功。`status` 的 `projectVerification.state` 初始为 `not_run`，可以显式调用 `verify <runId> -- npm test` 记录独立的 `passed` 或 `failed` 结果。`verify` 仅执行调用者指定的程序和参数，无 shell 拼接，不自动采用模型生成的命令；它在调用者权限下运行，只应用于你信任的项目及命令，不要传入密钥。验证日志与原始模型结果独立保存，验证只说明那次命令的退出结果，不证明其他检验已完成。
 
+### 在当前轮次里交互
+
+以下行为按桥接源码和假 app-server 测试说明，尚未在真实 Codex 上实测。把 `start` 返回的 `runId` 填到下面的 `$runId`。前台 `run --interactive` 也可从另一个终端控制。除非传了 `--quiet`，它会把运行 id 打到 stderr。用 `list` 核对 id 和工作目录。
+
+```bash
+codex-bridge start "只读检查测试目录，先问我优先分析哪部分，再给计划" --cwd ~/code/my-repo --mode plan --interactive --approvals-reviewer user
+codex-bridge status "$runId"
+```
+
+查看 `pending[]` 的 `kind`、`threadId`、`turnId`、`expiresAt` 和请求内容。把选中条目的 `id` 用作 `questionId` 或 `approvalId`。下面各行按需选用，所有控制命令都必须给出明确的 `runId`。
+
+```bash
+printf '%s\n' '优先分析登录测试' | codex-bridge answer "$runId" "$questionId"
+codex-bridge deny "$runId" "$approvalId"
+printf '%s\n' '请列出缺少的边界用例' | codex-bridge steer "$runId"
+codex-bridge wait "$runId"
+```
+
+- `userInput` 是阻塞问题，状态为 `waiting_for_input`。同一请求有多题时逐题回答。`status: "staged"` 表示暂存在进程内，答齐才给原请求回一份应答。`status: "sent"` 表示桥接已发出应答。
+- `approval` 的状态为 `waiting_for_approval`，同时有阻塞问题时优先显示此状态。逐条核对工具、命令、路径和权限范围，得到明确许可后才用 `approve`。只处理到达桥接的请求，规则、钩子和自动审查者仍可能提前决定。
+- `asyncQuestion` 是通知，任务可以继续 `running`。对它用 `answer` 会像 `steer` 一样向当前轮次发送一次 `turn/steer`。`status: "accepted"` 只确认服务端回了匹配的轮次 id，模型是否采纳要看最终结果。服务端不支持、拒绝或缺少匹配回执时，命令失败。桥接不会重发或另开一轮。
+
+阻塞问题或审批到期时，桥接不授予权限并请求中断本轮。异步问题到期只从待办里移除。等待期间 `--timeout` 照常计时。`wait --timeout` 只限制这次查询。
+
+控制命令在 stdout 返回一个 JSON 文档。`ok: true` 只说明这次操作达到了 `status` 所示阶段。跨运行、已处理或过期的条目都不能再答。失败或没收到回执时先查 `status`，不要自动重发。任务结果用 `wait` 取。
+
+控制通道使用仅限本机当前用户的 Unix 套接字。同一用户下的其他进程也能操作任务，只在可信环境中启用。仅通过 stdin 传普通文本，最多 8192 个 UTF-8 字节，切勿输入密码、令牌等秘密。桥接不支持标为秘密的问题，Codex 自己的线程历史可能保留输入。
+
 ### 退出码
 
 | 码 | 含义 | 怎么处理 |
@@ -159,13 +193,13 @@ EOF
 | `1` | 任务失败：这一轮自己失败（`error.code` 是 Codex 的词），线程无法续接（`error.kind: "resume-failed"`），app-server 中途退出（`agent-exit`），或者后台进程异常退出（`worker-lost`） | 读 `error`。可以用 `--session` 追问，或者换新线程重试 |
 | `2` | 用法错误，出在参数、目录或任务文本上 | 读 `error.message`，改命令。`run` 和 `start` 都在启动前检查：不启动 Codex，也不留下运行记录 |
 | `3` | 环境问题，找不到 codex | 跑 `doctor` |
-| `4` | 超时。任务的 `--timeout` 到点，这一轮被中止，`state: "timeout"`。或者 `wait --timeout` 到点，运行还在继续 | 先读 `response`，它可能已经是一份完整的回答。再加大 `--timeout`，或者改用 `start` + `wait` |
+| `4` | 超时。任务超时或阻塞请求等待超时而被中止时，`state: "timeout"`。`wait --timeout` 到点时，运行还在继续 | 先读 `response`，它可能已经是一份完整的回答。查询超时可以再用 `wait` |
 | `5` | 被手动中止，`state: "stopped"` | 无 |
 | `6` | 找不到该 runId | 用 `list` 查 |
 
 表外还有一个码。启动脚本找不到 Node.js 时，它只在 stderr 上说一句，退出码是 `127`。
 
-`4` 和 `5` 表示任务真的被中止了。中止请求（`stop`、Ctrl-C、SIGTERM、`--timeout` 到点）到达时，如果这一轮已经结束、桥接还在收尾，报告和退出码都是任务自己的，不会被改成 `timeout` 或 `stopped`。
+任务结果中的 `4` 和 `5` 表示任务被中止。中止请求到达时，如果这一轮已经结束、桥接还在收尾，报告和退出码都是任务自己的，不会被改成 `timeout` 或 `stopped`。
 
 ### 结果文档
 
@@ -252,8 +286,8 @@ EOF
 | `permissionMode`、`planMode`、`effectiveMode` | 线程的设置对应的模式名、这一轮是否在 plan 模式里跑、实际生效的模式。判断时用 `effectiveMode`。`guarded` 和 `edit` 在 Codex 里是同一组设置，报告的是你请求的那个名字 |
 | `approvalPolicy`、`approvalsReviewer`、`sandbox` | 线程报告的审批策略、审查者、沙箱，原样 |
 | `model` | 这一轮实际使用的模型和思考档位，`{providerId, modelId, options: {reasoningLevel}}`。不带 `--model` 时用你在 Codex 里配置的模型 |
-| `permissions[]` | 到达桥接的每一个审批请求和桥接的答复，以及 Codex 自己的审查者做出的决定。`decidedBy` 是 `policy:allow`、`policy:deny`、`hook` 或 `codex:auto_review` |
-| `questions[]` | agent 的提问和它们是怎么结束的 |
+| `permissions[]` | 到达桥接的每一个审批请求和桥接的答复，以及 Codex 自己的审查者做出的决定。`decidedBy` 标明来源，例如 `policy:allow`、`policy:deny`、`hook`、`interactive` 或 `codex:auto_review` |
+| `questions[]` | agent 的提问和处理结果。交互时阻塞问题的 `answered` 和异步问题的 `steer_accepted` 对应不同的应答方式 |
 | `warnings` | 没有中止任务、但会影响你怎么读这一轮的提示。任务没做成时先看这里。它记录被策略批准和拒绝的审批、Codex 自己的警告和重试、审查者不是 `user` 时的说明、续接 plan 线程时的说明，以及量工作目录时的说明 |
 | `credentialSources` | 这一轮的模型请求用的是哪种登录：`["login"]` 是 ChatGPT 账号，`["api-key"]` 是 API 密钥。没有发出模型请求，或者没有登录时是 `[]` |
 | `hostRequestsNotServed` | app-server 发来、桥接没有实现的请求，见 [docs/troubleshooting.md](docs/troubleshooting.md) 的"已知限制" |
@@ -266,7 +300,7 @@ EOF
 
 ### 无人值守时的默认行为
 
-桥接启动的任务没有人坐在前面点"允许"。凡是桌面 app 会弹窗的地方，这里都有一个确定的默认值。
+以下是没有传 `--interactive` 时的默认行为。
 
 | `--mode` | 审批策略 | 沙箱 | agent 能做什么 | 会有审批请求到桥接吗 |
 |---|---|---|---|---|
@@ -311,7 +345,7 @@ EOF
 
 新线程没有名字，`title` 是空字符串。续接时 `title` 是线程的名字，线程没有名字时是第一条消息。
 
-不要续接正在桌面 app 里运行的那个线程。两个进程同时驱动同一个线程是否安全，源码里没有读到保证。
+不要续接正在桌面 app 或桥接里运行的线程。两个进程同时驱动同一个线程是否安全，源码里没有读到保证。
 
 ### 子代理
 
@@ -389,7 +423,7 @@ console.log(result.response);
 
 包没有发布到 npm。要在别的项目里用这个名字，从检出安装：在那个项目里运行 `npm install <检出目录>`，它把 `codex-bridge` 写成 `file:` 依赖，并在 `node_modules` 里链到这份检出。2026-12-12 实测：之后 `import { runTask } from "codex-bridge"` 可用，`node_modules/.bin/codex-bridge` 也能用，检出目录里没有写入任何文件。
 
-`runTask` 返回的对象与命令行打印的结果文档相同，多一个 `transcript`，没有 `files`。选项与命令行同名同义。参数和错误的细节见 [docs/development.md](docs/development.md)。
+`runTask` 返回的对象与命令行打印的结果文档相同，多一个 `transcript`，没有 `files`。`--interactive` 和 `--interaction-timeout` 供命令行使用。库通过 `onPermission` 和 `onUserInput` 处理审批和提问。参数和错误的细节见 [docs/development.md](docs/development.md)。
 
 ## 文档
 

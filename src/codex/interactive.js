@@ -100,6 +100,7 @@ export class TurnControl {
       this.emit("permission", entry);
     } else {
       group.entry.resolution = reason === "sent" ? "answered" : reason;
+      group.entry.interactive = true;
       this.emit("question", group.entry);
     }
   }
@@ -267,5 +268,19 @@ export class TurnControl {
       if (value === text || (text.length >= 4 && value.includes(text))) return "<redacted>";
     }
     return value;
+  }
+
+  // Leave protocol enums and routing fields alone even when someone answers
+  // "allow" or "completed". Scrub free-form fields before any reporter sees them.
+  sanitize(value, key = "") {
+    if (Array.isArray(value)) return value.map((item) => this.sanitize(item, key));
+    if (value && typeof value === "object") {
+      if (value.isSecret) return { isSecret: true };
+      if (value.type === "userMessage") return { ...value, text: "<redacted>" };
+      return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, this.sanitize(item, name)]));
+    }
+    if (/(?:token|email|accountId|userId|apiKey|authorization|password|secret)$/i.test(key) && typeof value === "string") return "<redacted>";
+    if (/^(?:schema|state|type|status|kind|decision|decidedBy|resolution|resultType|stopReason|action|method|direction|id|runId|turnId|threadId|sessionId)$/.test(key)) return value;
+    return this.redact(value);
   }
 }
