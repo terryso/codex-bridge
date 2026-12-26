@@ -56,6 +56,8 @@ Based on the bridge code and fake app-server tests. This workflow has not been m
 | `approval` | `waiting_for_approval` takes priority when questions also exist. Show the user the exact action and scope. Run `$B approve <runId> <approvalId>` only after explicit authorization for that request, or `$B deny <runId> <approvalId>` to refuse. Commands and patches are approved once. A permission grant can last until the turn ends. A model suggestion never constitutes approval |
 | `asyncQuestion` | The turn may still be `running`. This is a notification. Piping text into `$B answer <runId> <questionId>` sends one `turn/steer`, as does `$B steer <runId>` for new instructions. `accepted` confirms a matching turn id from the server. Check the final result for what the model did. An unsupported or refused request cannot start a new turn |
 
+When `canApprove` is false, only denial is available. For example, a patch with `grantRoot` may ask for session access. Do not attempt to bypass the restriction through another command.
+
 Send only ordinary, non-secret text via stdin (up to 8192 UTF-8 bytes). Keep it out of command arguments and shell history. Never send passwords, credentials or tokens. Questions marked secret are unsupported. Codex may retain input in its thread history. With `--interactive`, `--record-wire` stores only frame metadata.
 
 Each request has an `--interaction-timeout` in seconds, 300 by default, greater than 0 and at most 86400. Expiry of a blocking question or approval grants nothing and requests an interrupt. Asynchronous questions simply expire. The task's own `--timeout` still applies while waiting.

@@ -315,7 +315,10 @@ export function interactiveApproval({ id, method, params }, changes) {
     ? Object.keys(permissions).length > 0 && Object.entries(permissions).every(([key, value]) =>
         ["network", "fileSystem"].includes(key) && typeof value === "object" && !Array.isArray(value))
     : patch
-      ? Array.isArray(changes) && changes.length > 0 && changes.every((change) => typeof change?.path === "string")
+      // FileChangeRequestApprovalParams.ts describes grantRoot as a possible
+      // session-wide grant. Only enable a fully visible, one-off patch here.
+      ? params.grantRoot == null && Array.isArray(changes) && changes.length > 0 &&
+        changes.every((change) => typeof change?.path === "string" && typeof change.diff === "string")
       : ["command", "humanCommand"].includes(request.kind) && typeof request.command === "string" && !!request.command.trim());
   return {
     view: {

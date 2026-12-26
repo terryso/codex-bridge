@@ -21,7 +21,7 @@
 //                               a commandExecution waits for item/commandExecution/requestApproval. On accept the
 //                               item ends completed; on decline it ends declined with no exit code and no output
 //                               (m3-untrusted-accept.ndjson, m3b-untrusted-decline.ndjson)
-//   file-change-approval        a fileChange item waits for item/fileChange/requestApproval
+//   file-change-approval [once] a fileChange waits for approval, "once" omits grantRoot
 //   permissions                 the model asks for more permissions: item/permissions/requestApproval
 //   user-input                  item/tool/requestUserInput with two questions, isBlocking true
 //   secret-input                a blocking question the host must never expose
@@ -634,7 +634,7 @@ const SCENARIOS = {
     const started = startItem(ctx, { type: "fileChange", id: uid("patch"), status: "inProgress", changes: [{ path: "notes.txt", kind: { type: "add" }, diff: "+hello\n" }] });
     const status = await approvalFlow(ctx, {
       method: "item/fileChange/requestApproval",
-      requestParams: { threadId: ctx.threadId, turnId: ctx.turnId, itemId: started.id, startedAtMs: started.startedAtMs, reason: "Allow adding a file in the workspace?", grantRoot: ctx.thread.cwd },
+      requestParams: { threadId: ctx.threadId, turnId: ctx.turnId, itemId: started.id, startedAtMs: started.startedAtMs, reason: "Allow adding a file in the workspace?", grantRoot: ctx.arg === "once" ? null : ctx.thread.cwd },
       started,
       accepted: { status: "completed" },
     });

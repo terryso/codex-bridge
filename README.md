@@ -176,7 +176,7 @@ codex-bridge wait "$runId"
 ```
 
 - `userInput` 是阻塞问题，状态为 `waiting_for_input`。同一请求有多题时逐题回答。`status: "staged"` 表示暂存在进程内，答齐才给原请求回一份应答。`status: "sent"` 表示桥接已发出应答。
-- `approval` 的状态为 `waiting_for_approval`，同时有阻塞问题时优先显示此状态。逐条核对工具、命令、路径和权限范围，得到明确许可后才用 `approve`。只处理到达桥接的请求，规则、钩子和自动审查者仍可能提前决定。
+- `approval` 的状态为 `waiting_for_approval`，同时有阻塞问题时优先显示此状态。逐条核对工具、命令、路径和权限范围，得到明确许可后才用 `approve`。`canApprove: false` 时只能拒绝，例如带 `grantRoot` 的补丁可能请求会话范围的权限。只处理到达桥接的请求，规则、钩子和自动审查者仍可能提前决定。
 - `asyncQuestion` 是通知，任务可以继续 `running`。对它用 `answer` 会像 `steer` 一样向当前轮次发送一次 `turn/steer`。`status: "accepted"` 只确认服务端回了匹配的轮次 id，模型是否采纳要看最终结果。服务端不支持、拒绝或缺少匹配回执时，命令失败。桥接不会重发或另开一轮。
 
 阻塞问题或审批到期时，桥接不授予权限并请求中断本轮。异步问题到期只从待办里移除。等待期间 `--timeout` 照常计时。`wait --timeout` 只限制这次查询。

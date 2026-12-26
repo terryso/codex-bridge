@@ -159,10 +159,20 @@ test("permission grants have turn scope only and a refused patch stays refused",
   const patch = await start("file-change-approval");
   const [change] = (await status(patch.runId, pending(1))).pending;
   assert.equal(change.toolName, "apply_patch");
+  assert.equal(change.canApprove, false);
+  assert.ok(change.grantRoot);
+  await cli(["approve", patch.runId, change.id], undefined, "refused");
   await cli(["deny", patch.runId, change.id]);
   const result = await cli(["wait", patch.runId]);
   assert.equal(result.permissions[0].decision, "deny");
   assert.deepEqual(frames().at(-1).result, { decision: "decline" });
+  const once = await start("file-change-approval once");
+  const [single] = (await status(once.runId, pending(1))).pending;
+  assert.equal(single.canApprove, true);
+  assert.equal(single.changes[0].path, "notes.txt");
+  await cli(["approve", once.runId, single.id]);
+  await cli(["wait", once.runId]);
+  assert.deepEqual(frames().at(-1).result, { decision: "accept" });
 });
 
 test("serverRequest/resolved withdraws only the matching pending question", async (t) => {
