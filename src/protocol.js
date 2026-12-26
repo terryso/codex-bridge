@@ -22,6 +22,9 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 
+// The turn owner will respond itself, or the server withdrew this request.
+export const DEFERRED = Symbol("deferred reverse reply");
+
 /** Error with a machine-readable `kind` and, for protocol errors, the agent's error `code`. */
 export class BridgeError extends Error {
   constructor(message, { kind = "bridge", code, data } = {}) {
@@ -96,6 +99,7 @@ export class AppServerClient extends EventEmitter {
     handlers = {},
     onMessage,
     onStderrLine,
+    suppressStderr = false,
   }) {
     super();
     this.command = command;
@@ -106,6 +110,7 @@ export class AppServerClient extends EventEmitter {
     this.handlers = handlers;
     this.onMessage = onMessage;
     this.onStderrLine = onStderrLine;
+    this.suppressStderr = suppressStderr;
     this.child = null;
     this.#splitter = new LineSplitter((line) => this.#onLine(line));
   }
@@ -132,6 +137,9 @@ export class AppServerClient extends EventEmitter {
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;
+    // A server may close its read end between a control decision and the
+    // asynchronous write. The write callback and process exit handle that race.
+    child.stdin.on("error", (error) => this.emit("protocolError", error));
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => this.#splitter.push(chunk));
@@ -171,13 +179,14 @@ export class AppServerClient extends EventEmitter {
   }
 
   #pushStderrLine(line) {
+    if (this.suppressStderr) return;
     this.#stderrLines.push(line);
     if (this.#stderrLines.length > STDERR_TAIL_LINES) this.#stderrLines.shift();
     this.onStderrLine?.(line);
   }
 
   /** Sends a request and resolves with `result`. Rejects with BridgeError on error/timeout/exit. */
-  request(method, params, { timeoutMs = this.requestTimeoutMs } = {}) {
+  request(method, params, { timeoutMs = this.requestTimeoutMs, signal } = {}) {
     if (this.#exit) {
       return Promise.reject(
         BridgeError.fromExit(this.#exit, `Codex agent is not running; cannot send ${method}`),
@@ -188,6 +197,7 @@ export class AppServerClient extends EventEmitter {
       const timer =
         timeoutMs > 0
           ? setTimeout(() => {
+              signal?.removeEventListener("abort", abort);
               this.#pending.delete(id);
               reject(
                 new BridgeError(`Codex agent did not answer "${method}" within ${timeoutMs} ms`, {
@@ -196,11 +206,20 @@ export class AppServerClient extends EventEmitter {
               );
             }, timeoutMs)
           : null;
-      this.#pending.set(id, { method, resolve, reject, timer });
+      const abort = () => {
+        if (!this.#pending.delete(id)) return;
+        clearTimeout(timer);
+        reject(new BridgeError("Turn ended before the reply", { kind: "cancelled" }));
+      };
+      const cleanup = () => signal?.removeEventListener("abort", abort);
+      this.#pending.set(id, { method, resolve, reject, timer, cleanup });
+      if (signal?.aborted) return abort();
+      signal?.addEventListener("abort", abort, { once: true });
       try {
         this.#write({ id, method, params });
       } catch (error) {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
         this.#pending.delete(id);
         reject(new BridgeError(`Cannot send "${method}": ${error.message}`, { kind: "write" }));
       }
@@ -211,22 +230,22 @@ export class AppServerClient extends EventEmitter {
     this.#write({ method, params });
   }
 
-  respond(id, result) {
-    this.#write({ id, result });
+  respond(id, result, callback) {
+    this.#write({ id, result }, callback);
   }
 
   respondError(id, code, message, data) {
     this.#write({ id, error: { code, message, ...(data === undefined ? {} : { data }) } });
   }
 
-  #write(message) {
-    if (!this.child || this.#exit) {
+  #write(message, callback) {
+    if (!this.child || this.#exit || this.#closing) {
       throw new Error("agent process is not running");
     }
     // The member goes in first, and the tap sees the frame as it goes out (see the header).
     const frame = { jsonrpc: "2.0", ...message };
     this.onMessage?.("out", frame);
-    this.child.stdin.write(`${JSON.stringify(frame)}\n`);
+    this.child.stdin.write(`${JSON.stringify(frame)}\n`, callback);
   }
 
   #onLine(line) {
@@ -255,6 +274,7 @@ export class AppServerClient extends EventEmitter {
     const pending = this.#pending.get(message.id);
     if (!pending) return;
     this.#pending.delete(message.id);
+    pending.cleanup();
     clearTimeout(pending.timer);
     if (message.error) {
       pending.reject(
@@ -273,13 +293,14 @@ export class AppServerClient extends EventEmitter {
     void (async () => {
       let result;
       try {
-        const handler = this.handlers[message.method];
+        const handler = Object.hasOwn(this.handlers, message.method) && this.handlers[message.method];
         if (!handler) {
           throw new BridgeError(`codex-bridge does not implement server request "${message.method}"`, {
             code: -32601,
           });
         }
         result = await handler(message.params ?? {}, message);
+        if (result === DEFERRED) return;
         if (result === undefined) {
           throw new BridgeError(`No answer available for server request "${message.method}"`, {
             code: -32601,
@@ -342,6 +363,7 @@ export class AppServerClient extends EventEmitter {
     this.#splitter.flush();
     for (const pending of this.#pending.values()) {
       clearTimeout(pending.timer);
+      pending.cleanup();
       pending.reject(
         BridgeError.fromExit(exit, `Codex agent exited before answering "${pending.method}"`),
       );

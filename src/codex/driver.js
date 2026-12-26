@@ -4,8 +4,8 @@
 // Next to each line that is not obvious stands what it rests on: a recorded run in .audit/proto/ (Codex
 // 0.171.0 or 0.177.1), or a place in the openai/codex source as docs/protocol.md cites it.
 
-import { BridgeError, AppServerClient } from "../protocol.js";
-import { asyncQuestionEntry, autoReviewEntry } from "./host.js";
+import { BridgeError, AppServerClient, DEFERRED } from "../protocol.js";
+import { asyncQuestionEntry, autoReviewEntry, interactiveHandlers } from "./host.js";
 import { createItemTracker, toolEvent } from "./items.js";
 
 /** `clientInfo.name`. It becomes the thread's `originator` (log-turn-0.171.0.ndjson L12). */
@@ -113,7 +113,7 @@ function settingsOf(client) {
 }
 
 /** Starts the server and shakes hands with it. */
-async function connect({ bin, cwd, env, version, onEvent, recordWire = false, requestTimeoutMs = SERVER_REQUEST_TIMEOUT_MS }) {
+async function connect({ bin, cwd, env, version, onEvent, recordWire = false, interactive = false, requestTimeoutMs = SERVER_REQUEST_TIMEOUT_MS }) {
   const { command, args } = launchOf(bin);
   const client = new AppServerClient({
     command,
@@ -121,7 +121,15 @@ async function connect({ bin, cwd, env, version, onEvent, recordWire = false, re
     cwd,
     env,
     requestTimeoutMs,
-    onMessage: recordWire ? (direction, message) => onEvent?.("wire", { direction, message: withoutAccountIdentifiers(message) }) : undefined,
+    onMessage: recordWire ? (direction, message) => {
+      // Answers, later echoes and diagnostic errors can all contain control input.
+      const frame = interactive
+        ? { method: message.method, id: typeof message.id === "number" ? message.id : undefined,
+            type: message.error ? "error" : message.result !== undefined ? "result" : message.id == null ? "notification" : "request" }
+        : withoutAccountIdentifiers(message);
+      onEvent?.("wire", { direction, message: frame });
+    } : undefined,
+    suppressStderr: interactive,
     onStderrLine: (line) => onEvent?.("agent.stderr", { line }),
   });
   client.start();
@@ -293,7 +301,7 @@ function addUsage(usage, last) {
  */
 export async function runTurn(
   client,
-  { threadId, text, inputId = null, mode, timeoutMs = 0, signal, policy, record, onEvent, stopGraceMs = STOP_GRACE_MS },
+  { threadId, text, inputId = null, mode, timeoutMs = 0, signal, policy, record, control, onEvent, stopGraceMs = STOP_GRACE_MS },
 ) {
   if (mode !== undefined && !Object.hasOwn(MODES, mode)) throw unknownMode(mode);
   const emit = (type, data) => onEvent?.(type, data);
@@ -354,6 +362,7 @@ export async function runTurn(
   const end = (outcome) => {
     if (settled) return;
     settled = true;
+    control?.finish("cancelled");
     resolveEnd(outcome);
   };
 
@@ -407,6 +416,7 @@ export async function runTurn(
   };
 
   const handle = (method, params = {}) => {
+    if (settled) return;
     // Nothing that belongs to another turn or thread counts. Right after a resumed thread's turn/start a
     // usage update for the previous turn arrives, before the new turn's id is known (m7b.ndjson L27-L30),
     // so every id a notification carries must be this turn's or this thread's. `turn/completed` has no
@@ -414,6 +424,8 @@ export async function runTurn(
     // L94). A `warning` carries only the thread and a `configWarning` nothing at all (log-turn L9, L15).
     const turnOf = params.turnId ?? params.turn?.id;
     if ((turnOf != null && turnOf !== turnId) || (params.threadId != null && params.threadId !== threadId)) return;
+    if (control && method === "turn/completed" && (params.threadId !== threadId || params.turn?.id !== turnId)) return;
+    if (control && method.startsWith("item/") && (params.threadId !== threadId || params.turnId !== turnId)) return;
     const item = params.item;
     switch (method) {
       case "item/started":
@@ -424,17 +436,18 @@ export async function runTurn(
       case "item/completed":
         tracker.complete(item);
         emitSubagents(item, true);
-        // An async question is an agentMessage with questions (m9-userinput.ndjson L93-L94). Nobody answers it.
+        // Async delivery has no RPC id. It can only be followed up as new input.
         if (item?.type === "agentMessage" && item.questions != null) {
           const entry = asyncQuestionEntry(item, threadId);
+          if (control && !control.asyncQuestion(item, entry)) return;
           questions.push(entry);
-          emit("question", entry);
+          if (!control || entry.resolution !== "pending") emit("question", entry);
         }
         emitTool("tool.end", item);
         return;
       case "item/agentMessage/delta":
         tracker.delta(params.itemId, params.delta);
-        emit("text.delta", { delta: params.delta });
+        if (!control) emit("text.delta", { delta: params.delta });
         return;
       // Kept only for an item that never completes (items.js).
       case "item/commandExecution/outputDelta":
@@ -461,6 +474,8 @@ export async function runTurn(
         }
         return;
       }
+      case "serverRequest/resolved":
+        return control?.resolved(params);
       case "turn/completed":
         turn = params.turn ?? {};
         return end({ type: "completed" });
@@ -468,10 +483,19 @@ export async function runTurn(
     }
   };
 
-  const onNotification = (method, params) => (turnId ? handle(method, params) : queue.push([method, params]));
+  const onNotification = (method, params) => (turnId ? handle(method, params) : queue.push(() => handle(method, params)));
+  if (control) {
+    // Requests can arrive in the same read as turn/start, before its promise
+    // resolves. Preserve their order relative to withdrawals and completion.
+    client.handlers = { ...handlers, ...interactiveHandlers((_params, message) => {
+      if (turnId) control.reverse(message);
+      else queue.push(() => control.reverse(message));
+      return DEFERRED;
+    }) };
+  }
   // A request with no handler gets -32601 from the client. Its name is kept, for hostRequestsNotServed.
   const onReverseRequest = (message) => {
-    if (!client.handlers?.[message.method] && !unserved.includes(message.method)) unserved.push(message.method);
+    if (!Object.hasOwn(client.handlers ?? {}, message.method) && !unserved.includes(message.method)) unserved.push(message.method);
   };
   const onExit = (exit) => end({ type: "exit", exit });
 
@@ -486,6 +510,7 @@ export async function runTurn(
       if (settled) return;
       emit("stop.failed", { message: error.message });
     });
+    control?.finish(stopReason);
   };
   const requestStop = (reason) => {
     // At most once, and never after the turn ended.
@@ -513,8 +538,12 @@ export async function runTurn(
     const answer = await client.request("turn/start", request);
     turnId = answer?.turn?.id;
     if (!turnId) throw new BridgeError("Codex did not say which turn it started", { kind: "protocol" });
+    if (control && (typeof turnId !== "string" || answer.turn.status !== "inProgress")) {
+      throw new BridgeError("No active turn for interactive control", { kind: "protocol" });
+    }
     emit("turn.started", { turnId });
-    for (const [method, params] of queue.splice(0)) handle(method, params);
+    control?.begin({ threadId, turnId, client, record, tracker, stop: requestStop, deadline: timeoutMs ? startedAt + timeoutMs : Infinity });
+    for (const dispatch of queue.splice(0)) dispatch();
     // The stop landed while turn/start was in flight. It reaches the turn that is running now, once.
     if (stopReason) deliverStop();
 
@@ -557,6 +586,7 @@ export async function runTurn(
       stopReason: stopped ? stopReason : null,
     };
   } finally {
+    control?.finish("cancelled");
     signal?.removeEventListener("abort", onAbort);
     client.off("notification", onNotification);
     client.off("reverseRequest", onReverseRequest);

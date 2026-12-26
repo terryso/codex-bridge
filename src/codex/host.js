@@ -285,3 +285,42 @@ export function createHostPolicy({ permissionPolicy = "allow", onPermission, onU
 
   return { handlers, record };
 }
+
+// Only these four methods can be deferred to the owner. An interactive handler
+// must never fall back to the unattended "allow" default, even during startup.
+export function interactiveHandlers(reverse) {
+  return {
+    "item/tool/requestUserInput": reverse,
+    "item/commandExecution/requestApproval": reverse,
+    "item/fileChange/requestApproval": reverse,
+    "item/permissions/requestApproval": reverse,
+  };
+}
+
+/** Expose exactly the scope the caller is asked to approve. No session grant or rule mutation. */
+export function interactiveApproval({ id, method, params }, changes) {
+  const profile = method === "item/permissions/requestApproval";
+  const patch = method === "item/fileChange/requestApproval";
+  const request = approvalRequest({
+    requestId: id, params,
+    kind: profile ? "permissions" : patch ? "fileChange" : params.kind ?? "command",
+    toolName: profile ? "request_permissions" : patch ? "apply_patch" : "shell",
+    command: params.command ?? null, cwd: params.cwd ?? null, grantRoot: params.grantRoot,
+  });
+  const permissions = Object.fromEntries(Object.entries(params.permissions ?? {}).filter(([, value]) => value != null));
+  const canApprove = profile ? Object.keys(permissions).length > 0
+    : patch ? Array.isArray(changes) && changes.length > 0
+    : Boolean(request.command) && (params.availableDecisions == null || params.availableDecisions.includes?.("accept") === true);
+  return {
+    view: {
+      toolName: request.toolName, approvalKind: request.kind,
+      command: request.command, cwd: request.cwd, reason: request.reason, canApprove,
+      environmentId: params.environmentId, networkApprovalContext: params.networkApprovalContext,
+      additionalPermissions: params.additionalPermissions, grantRoot: params.grantRoot,
+      ...(patch ? { changes } : {}),
+      ...(profile ? { permissions, scope: "turn" } : {}),
+    },
+    reply: (allow) => profile ? { permissions: allow ? permissions : {}, scope: "turn" } : { decision: allow ? "accept" : "decline" },
+    entry: (allow, source) => recorded(request, allow ? "allow" : "deny", source),
+  };
+}

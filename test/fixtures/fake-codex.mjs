@@ -24,6 +24,11 @@
 //   file-change-approval        a fileChange item waits for item/fileChange/requestApproval
 //   permissions                 the model asks for more permissions: item/permissions/requestApproval
 //   user-input                  item/tool/requestUserInput with two questions, isBlocking true
+//   secret-input                a blocking question the host must never expose
+//   parallel [cancel]           approvals for other turns, then one approval and one question at once.
+//                               With cancel the server withdraws the question after the approval
+//   steer [reject|unsupported|mismatch|late]
+//                               wait for turn/steer. "late" delivers an ack after turn/completed
 //   async-question [<ms>]       an agentMessage with delivery "async" and questions, a sleep item, then the final
 //                               message (m9-userinput.ndjson). The real sleep lasted 30 s; <ms> is this one's length
 //   plan [<text>]               a plan item with text and no final message (m5b-plan-turn.ndjson). This is also
@@ -101,6 +106,10 @@ const send = (message) => {
   const frame = `${JSON.stringify(message)}\n`;
   if (outbox) outbox.push(frame);
   else process.stdout.write(frame);
+};
+const flushOutbox = () => {
+  process.stdout.write(outbox.join(""));
+  outbox = null;
 };
 const reply = (requestId, result) => send({ id: requestId, result });
 const fail = (requestId, code, message, data) => send({ id: requestId, error: { code, message, ...(data === undefined ? {} : { data }) } });
@@ -387,7 +396,11 @@ function endTurn(ctx, { status, error = null, items = [], itemsView = "notLoaded
 function reverse(method, params) {
   return new Promise((resolve) => {
     const requestId = nextReverseId++;
-    reverseAnswers.set(requestId, resolve);
+    const active = activeTurns.get(params.threadId);
+    reverseAnswers.set(requestId, (answer) => {
+      // A conservative reply racing an interrupt must not produce a second turn/completed.
+      if (activeTurns.get(params.threadId) === active) resolve(answer);
+    });
     send({ id: requestId, method, params });
   });
 }
@@ -669,6 +682,45 @@ const SCENARIOS = {
     usageUpdate(ctx, { totalTokens: 800, inputTokens: 700, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 100, reasoningOutputTokens: 0 });
     const final = say(ctx, finalAnswer(Object.keys(answer.result?.answers ?? {}).length ? "Went with the answers I was given." : "No answer came, so I chose a.py myself."));
     endTurn(ctx, { status: "completed", items: [final], itemsView: "summary" });
+  },
+
+  async "secret-input"(ctx) {
+    const answer = await reverse("item/tool/requestUserInput", {
+      threadId: ctx.threadId, turnId: ctx.turnId, itemId: uid("ask"), isBlocking: true,
+      questions: [{ id: "private", header: "Secret", question: "secret-question-81293", isOther: true, isSecret: true }],
+    });
+    endTurn(ctx, { status: Object.keys(answer.result?.answers ?? {}).length ? "failed" : "completed" });
+  },
+
+  // Synthetic races. Invalid requests must never reach a person or fall back to policy:allow.
+  async parallel(ctx) {
+    const { threadId, turnId } = ctx;
+    const approval = (route, command) => reverse("item/commandExecution/requestApproval", {
+      threadId, turnId, itemId: uid("exec"), kind: "command", cwd: ctx.thread.cwd, command, availableDecisions: ["accept", "cancel"], ...route,
+    });
+    void approval({ threadId: uid("other") }, "wrong-thread");
+    void approval({ turnId: uid("past") }, "wrong-turn");
+    const requestId = nextReverseId;
+    const question = reverse("item/tool/requestUserInput", {
+      threadId, turnId, itemId: uid("ask"), isBlocking: true,
+      questions: [{ id: "name", header: "File name", question: "Which file?", isOther: true, isSecret: false }],
+    });
+    notify("serverRequest/resolved", { threadId: uid("other"), requestId });
+    const decision = await approval({}, "pwd");
+    notify("serverRequest/resolved", { threadId, requestId: decision.id });
+    if (ctx.arg === "cancel") {
+      reverseAnswers.delete(requestId);
+      notify("serverRequest/resolved", { threadId, requestId });
+      return;
+    }
+    await question;
+    notify("serverRequest/resolved", { threadId, requestId });
+    endTurn(ctx, { status: "completed" });
+  },
+
+  async steer(ctx) {
+    runningCommand(ctx);
+    await hangUntilInterrupted(ctx);
   },
 
   /** m9-userinput.ndjson L66-L141. */
@@ -1023,16 +1075,40 @@ const methods = {
     reply(requestId, { turn });
     notify("thread/status/changed", { threadId: thread.id, status: { type: "active", activeFlags: [] } });
     notify("turn/started", { threadId: thread.id, turn: { ...turn, startedAt: ctx.startedAt } });
-    activeTurns.set(thread.id, { turnId: ctx.turnId, answerInterrupt: null, onInterrupt: null, interruptRequestId: null });
+    activeTurns.set(thread.id, { turnId: ctx.turnId, ctx, name, answerInterrupt: null, onInterrupt: null, interruptRequestId: null });
+    // On a real turn transition the server cancels its unanswered RPCs (docs/protocol.md §2).
+    if (["user-input", "approval", "file-change-approval", "permissions", "parallel", "secret-input"].includes(name)) {
+      void hangUntilInterrupted(ctx);
+    }
     const scenario = SCENARIOS[planning ? "plan" : name === "burst" ? "echo" : name === "slow-turn" ? "hang" : name];
     // An async scenario runs up to its first pause before it returns its promise.
     const running = scenario ? scenario(ctx) : endTurn(ctx, { status: "failed", error: turnError(`Unknown scenario "${name}".`, "other"), threadStatus: "systemError" });
-    if (outbox) {
-      const frames = outbox;
-      outbox = null;
-      process.stdout.write(frames.join(""));
-    }
+    if (outbox) flushOutbox();
     await running;
+  },
+
+  async "turn/steer"({ id: requestId, params }) {
+    const active = activeTurns.get(params.threadId);
+    if (!active || params.expectedTurnId !== active.turnId) return fail(requestId, -32600, "wrong active turn");
+    const { ctx, name, turnId } = active;
+    if (name === "steer" && ctx.arg === "unsupported") return fail(requestId, -32600, "Invalid request: unknown variant `turn/steer`");
+    const [input] = params.input ?? [];
+    if (params.input?.length !== 1 || input?.type !== "text" || !input.text || !Array.isArray(input.text_elements)) {
+      return fail(requestId, -32602, "invalid steer input");
+    }
+    // The server may copy private text back in diagnostics, errors and userMessage items.
+    process.stderr.write(input.text + "\n");
+    if (name === "steer" && ctx.arg === "reject") return fail(requestId, -32600, input.text, { detail: input.text });
+    if (name === "steer" && ctx.arg === "mismatch") return reply(requestId, { turnId: uid("other") });
+    // Send both frame orders in a single write to exercise promise/notification ordering.
+    outbox = [];
+    if (name === "steer" && ctx.arg === "late") endTurn(ctx, { status: "completed" });
+    reply(requestId, { turnId });
+    if (activeTurns.has(ctx.threadId)) {
+      promptItem({ ...ctx, text: input.text });
+      if (name === "steer") endTurn(ctx, { status: "completed" });
+    }
+    flushOutbox();
   },
 
   async "turn/interrupt"({ id: requestId, params }) {
