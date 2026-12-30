@@ -276,6 +276,8 @@ test("a wait deadline leaves approval open, its own deadline interrupts without 
   const result = await cli(["wait", runId], undefined, 4);
   const ended = await cli(["watch", runId, "--json"]);
   assert.deepEqual([ended.terminal, ended.state, ended.pending], [true, "timeout", []]);
+  assert.equal(ended.approvalWait.count, 1);
+  assert.ok(ended.approvalWait.wallMs > 0);
   assert.equal(result.stopReason, "timeout");
   await cli(["approve", runId, approval.id], undefined, "refused");
   assert.equal(frames().filter((frame) => frame.method === "turn/interrupt").length, 1);
@@ -309,6 +311,7 @@ test("a dead worker cannot receive approvals or leave actionable pending entries
   assert.deepEqual(lost.pending, []);
   await cli(["approve", runId, s.pending[0].id], undefined, "refused");
   const loss = await cli(["watch", runId, "--json"]);
+  assert.equal("approvalWait" in loss, false);
   assert.deepEqual([loss.reason, loss.error.kind, loss.pending], ["terminal", "worker-lost", []]);
   assert.equal((await cli(["wait", runId], undefined, 1)).error.kind, "worker-lost");
   assert.deepEqual(await cli(["watch", runId, "--json", "--cursor", loss.cursor]), loss);
@@ -517,6 +520,7 @@ test("the same probe waits by default, gets one scoped accept, then waits again"
   const result = await cli(["wait", runId]);
   assert.deepEqual(result.permissions.map((p) => [p.requestId, p.decision, p.decidedBy]), [[0, "allow", "policy:once"], [1, "deny", "interactive"]]);
   assert.ok(result.warnings.some((s) => s.includes("--approve-once")));
+  assert.equal((await cli(["watch", runId, "--json"])).approvalWait.count, 1);
   assert.equal(frames().filter((f) => f.result?.decision).length, 3);
   checkPrivate(runId);
 });
@@ -528,6 +532,7 @@ test("foreground scoped approval needs the exact test artifact and active thread
     ...probeOptions(cwd, "/usr/bin/stat -f %HT F1.xcresult")];
   const result = await cli(args);
   assert.deepEqual(result.permissions.map((p) => p.decidedBy), ["policy:once"]);
+  assert.deepEqual((await cli(["watch", result.runId, "--json"])).approvalWait, { count: 0, cumulativeMs: 0, wallMs: 0 });
   env.FAKE_CODEX_SETTINGS = JSON.stringify({ sandbox: { type: "dangerFullAccess" } });
   const changed = await cli(args, undefined, 4);
   assert.equal(changed.permissions[0].decision, "deny");
@@ -581,4 +586,29 @@ test("a scoped probe withdrawn in the turn/start batch sends no decision", { ski
   const result = await cli(["run", "scenario:probe withdraw", "--interactive", ...probeOptions(cwd)]);
   assert.equal(result.permissions[0].decidedBy, "interactive:withdrawn");
   assert.equal(frames().some((frame) => frame.result?.decision), false);
+});
+
+test("approval time counts simultaneous requests once each and excludes question-only time", async (t) => {
+  const { cli, start, status, frames } = sandbox(t);
+  const { runId } = await start("parallel overlap");
+  const s = await status(runId, pending(3));
+  const approvals = s.pending.filter(({ kind }) => kind === "approval");
+  assert.equal(approvals.length, 2);
+  const live = await cli(["watch", runId, "--json"]);
+  assert.equal("approvalWait" in live, false);
+  await cli(["deny", runId, approvals[1].id]);
+  await cli(["deny", runId, approvals[0].id]);
+  const [question] = (await cli(["watch", runId, "--json"])).pending;
+  assert.equal(question.kind, "userInput");
+  await cli(["answer", runId, question.id], "ready");
+  const done = await cli(["wait", runId]);
+  assert.equal("approvalWait" in done, false);
+  assert.equal("approvalWait" in await status(runId), false);
+  assert.equal("approvalWait" in await cli(["show", runId]), false);
+  const final = await cli(["watch", runId, "--json"]);
+  const { count, cumulativeMs, wallMs } = final.approvalWait;
+  assert.equal(count, 2);
+  assert.ok(wallMs > 0 && cumulativeMs > wallMs && cumulativeMs <= 2 * wallMs + 1);
+  assert.deepEqual(await cli(["watch", runId, "--json", "--cursor", final.cursor]), final);
+  assert.equal(frames().filter((f) => f.result?.decision).length, count);
 });

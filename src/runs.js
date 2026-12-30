@@ -77,6 +77,10 @@ function writeJsonAtomic(file, value) {
   renameSync(temporary, file);
 }
 
+function publicStatus({ pendingRevision, approvalWait, ...status }) {
+  return status;
+}
+
 export function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -192,8 +196,7 @@ export class RunStore {
       next.pendingRevision = (current.pendingRevision ?? 0) + Number(changed);
     }
     writeJsonAtomic(this.path(runId, RUN_FILES.status), next);
-    delete next.pendingRevision;
-    return next;
+    return publicStatus(next);
   }
 
   appendEvents(runId, events) {
@@ -227,11 +230,10 @@ export class RunStore {
   readStatus(runId) {
     const status = this.readLifecycle(runId);
     if (!status || typeof status !== "object" || Array.isArray(status)) return status;
-    delete status.pendingRevision;
     // Old runs and a worker dying between the append and the checkpoint still have the event log.
     const saved = readJson(this.path(runId, RUN_FILES.activity));
     const activity = saved?.sessionId || status.sessionId ? (saved ?? projectActivity(this.readEvents(runId))) : projectActivity(this.readEvents(runId));
-    return withActivity(status, activity);
+    return withActivity(publicStatus(status), activity);
   }
 
   // This claim is exclusive for the original run, not for individual questions.

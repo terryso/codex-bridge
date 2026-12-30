@@ -71,7 +71,8 @@ node test/fixtures/fake-codex.mjs app-server     # 在 stdout 上服务这个协
 | `file-change-approval` | 一个 `fileChange` 条目等着 `item/fileChange/requestApproval` |
 | `permissions` | 模型申请更多权限：`item/permissions/requestApproval` |
 | `user-input` | `item/tool/requestUserInput`，两个问题，`isBlocking` 是 `true` |
-| `secret-input`、`parallel [cancel]` | 秘密问题，或在同一批帧中交错出现的审批、提问和撤销。合成场景，真实未实测 |
+| `probe` | 合成的 macOS 产物检查审批，可模拟参数不一致、重复请求和撤销。假服务不执行命令 |
+| `secret-input`、`parallel [cancel\|overlap]` | 秘密问题，或在同一批帧中交错出现的审批、提问和撤销。`overlap` 同时发起两项审批，其中一项重复发送。合成场景，真实未实测 |
 | `steer [reject\|unsupported\|mismatch\|late\|no-ack\|exit]` | 追加输入的成功回执、拒绝、不支持、错轮次、结束后回执、无回执或进程退出。合成场景，真实未实测 |
 | `async-question [<ms>]` | 一条带 `questions` 的异步消息，一个 `sleep` 条目，然后是最终消息 |
 | `plan [<text>]` | 两次用量更新，一个 `plan` 条目，没有最终消息。线程在 plan 模式里时，每一轮都跑这个场景，不管文本是什么 |

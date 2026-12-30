@@ -4,6 +4,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunStore, bridgeHome, createRunId, isProcessAlive, isRunId, preview, processArgs } from "../../src/runs.js";
+import { createApprovalMeter } from "../../src/owner.js";
 import { watchRun } from "../../src/watch.js";
 import { createReporter, describeEvent, formatModel, formatTokens } from "../../src/reporter.js";
 
@@ -311,4 +312,34 @@ test("watch follows pre-revision owners and suppresses expired requests", async 
   write([{ ...item, expiresAt: new Date(0).toISOString() }]);
   const expired = await read(next.cursor);
   assert.deepEqual([expired.reason, expired.pending], ["changed", []]);
+});
+
+test("the approval meter integrates the pending count and the union of wait intervals", () => {
+  const measure = createApprovalMeter();
+  const a = { kind: "approval", id: "a" };
+  const b = { kind: "approval", id: "b" };
+  const q = { kind: "userInput", id: "q" };
+  measure([q], 0);
+  measure([a, q], 10);
+  measure([a, b, q], 30);
+  measure([b, q, a], 40);
+  measure([b, q], 50);
+  measure([q], 90);
+  measure([{ kind: "approval", id: "c" }], 120);
+  assert.deepEqual(measure([], 130), { count: 3, cumulativeMs: 110, wallMs: 90 });
+});
+
+test("terminal watch omits unknown timings and never forwards unrecognized fields", async (t) => {
+  const { store } = storeWithClock(t);
+  const { runId } = store.create({ interactive: true });
+  const read = () => watchRun(store, runId, { timeoutMs: 0 });
+  store.writeResult(runId, { runId, state: "completed" });
+  assert.equal("approvalWait" in await read(), false);
+  const expected = { count: 1, cumulativeMs: 11, wallMs: 11 };
+  for (const patch of [{ count: -1 }, { count: "private" }, { wallMs: 22 }, { cumulativeMs: null }]) {
+    store.updateStatus(runId, { approvalWait: { ...expected, ...patch } });
+    assert.equal("approvalWait" in await read(), false);
+  }
+  store.updateStatus(runId, { approvalWait: { ...expected, extra: "private" } });
+  assert.deepEqual((await read()).approvalWait, expected);
 });

@@ -23,6 +23,17 @@ function terminal(store, runId, result) {
   if (result.runId !== runId || !FINAL_STATES.includes(result.state)) throw new BridgeError("Invalid result record.");
   const snapshot = { state: result.state, reason: "terminal", terminal: true, pending: [], cursor: `${runId}:terminal` };
   if (result.error?.kind === "worker-lost") snapshot.error = { kind: "worker-lost" };
+  else {
+    // Control closes before result.json is written. finishedAt can still be absent.
+    const status = store.readLifecycle(runId);
+    if (status?.runId === runId && status.interactive === true && status.controlActive === false && status.approvalWait) {
+      const { count, cumulativeMs, wallMs } = status.approvalWait;
+      if ([count, cumulativeMs, wallMs].every((n) => Number.isSafeInteger(n) && n >= 0)
+          && wallMs <= cumulativeMs && (count > 0 || cumulativeMs === 0)) {
+        snapshot.approvalWait = { count, cumulativeMs, wallMs };
+      }
+    }
+  }
   if (result.state === "completed" && result.deferredQuestions?.some((q) => q.disposition === "awaiting_continuation")) {
     snapshot.taskState = store.readContinuation(runId) ? "continuation_claimed" : "waiting_for_input";
   }

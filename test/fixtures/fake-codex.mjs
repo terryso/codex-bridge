@@ -26,7 +26,7 @@
 //   user-input                  item/tool/requestUserInput with two questions, isBlocking true
 //   secret-input                a blocking question the host must never expose
 //   probe [repeat|forged|result|hold|withdraw]   synthetic direct stat request. No program is executed.
-//   parallel [cancel]           approvals for other turns, then one approval and one question at once.
+//   parallel [cancel|overlap]   wrong routes, then a question and one approval or two overlapping approvals.
 //                               With cancel the server withdraws the question after the approval
 //   steer [reject|unsupported|mismatch|late|no-ack|exit]
 //                               wait for turn/steer. "late" delivers an ack after turn/completed
@@ -741,8 +741,19 @@ const SCENARIOS = {
       questions: [{ id: "name", header: "File name", question: "Which file?", isOther: true, isSecret: false }],
     });
     notify("serverRequest/resolved", { threadId: uid("other"), requestId });
-    const decision = await approval({}, "pwd");
-    notify("serverRequest/resolved", { threadId, requestId: decision.id });
+    if (ctx.arg === "overlap") {
+      // Deliver the first RPC twice, with the same protocol id.
+      const params = { threadId, turnId, itemId: uid("exec"), kind: "command", cwd: ctx.thread.cwd, command: "pwd" };
+      const id = nextReverseId;
+      const method = "item/commandExecution/requestApproval";
+      const first = reverse(method, params);
+      send({ id, method, params });
+      const answers = await Promise.all([first, approval({}, "pwd")]);
+      for (const answer of answers) notify("serverRequest/resolved", { threadId, requestId: answer.id });
+    } else {
+      const decision = await approval({}, "pwd");
+      notify("serverRequest/resolved", { threadId, requestId: decision.id });
+    }
     if (ctx.arg === "cancel") {
       reverseAnswers.delete(requestId);
       notify("serverRequest/resolved", { threadId, requestId });
