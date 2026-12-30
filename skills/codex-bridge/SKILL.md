@@ -32,7 +32,7 @@ Full reference: `<repository>/README.en.md` (English) or `<repository>/README.md
 | First time on a machine | `$B doctor` checks that Codex can be launched. It calls no model |
 | Short task | `$B run "<task>" --cwd <repo>` blocks and prints one JSON document |
 | May outlive your shell timeout | `$B start "<task>" --cwd <repo>` prints `runId` at once, then `$B wait <runId>` |
-| Answer questions or decide approvals during a turn | `$B start "<task>" --cwd <repo> --interactive --approvals-reviewer user`, then poll `$B status <runId>` |
+| Answer questions or decide approvals during a turn | `$B start "<task>" --cwd <repo> --interactive --approvals-reviewer user`, then `$B watch <runId> --json` |
 | More instructions during an interactive turn | Send plain text to `$B steer <runId>` on stdin |
 | Follow-up on the same work | `$B run "<task>" --cwd <repo> --session <sessionId>`. `<sessionId>` is the `sessionId` field of the result you continue. Read "Modes do not carry over" and "Plan mode stays with the thread" below first |
 | Only a plan, no changes | add `--mode plan` |
@@ -46,7 +46,7 @@ Include the goal, relevant paths, constraints and how to verify. By default runs
 Based on the bridge code and fake app-server tests. This workflow has not been measured on a real Codex. Choose `--interactive` on `run` or `start` up front. Omit `--permission-policy` with it. Use this only in a trusted environment. The local Unix socket is private to the owner, so other processes with that same user id can also send decisions.
 
 1. Get the explicit `runId` from the JSON of `start`, or from stderr of a foreground `run` unless it has `--quiet`. Use `$B list` to confirm the workspace and id. Use the same local user and bridge home for each command.
-2. Poll `$B status <runId>`. Check every `pending[]` entry, including `kind`, `threadId`, `turnId`, `expiresAt` and request details. Pass the selected entry's `id` as the question or approval id. Never substitute a session id, tool id, array index or an id from another run.
+2. Use `$B watch <runId> --json` for a pending or terminal snapshot. For the next change, pass the returned `--cursor <cursor>`. A query timeout leaves the run active. Stop on `terminal: true`. Inspect `$B status <runId>` before acting. Check every `pending[]` entry, including `kind`, `threadId`, `turnId`, `expiresAt` and request details. Pass the selected entry's `id` as the question or approval id. Never substitute a session id, tool id, array index or an id from another run.
 3. Act on each entry according to its kind below. A control command prints one JSON reply. Check `ok` and `status`. Do not retry automatically on failure or missing acknowledgement. Check the run again.
 4. Use `$B wait <runId>` for the final result. A short `wait --timeout` lets you resume polling. Use `$B stop <runId>` to interrupt the turn.
 

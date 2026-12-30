@@ -4,6 +4,7 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunStore, bridgeHome, createRunId, isProcessAlive, isRunId, preview, processArgs } from "../../src/runs.js";
+import { watchRun } from "../../src/watch.js";
 import { createReporter, describeEvent, formatModel, formatTokens } from "../../src/reporter.js";
 
 function storeWithClock(t) {
@@ -272,4 +273,42 @@ test("reporter formatting helpers", () => {
   // A call that failed does not get the mark of one that went well.
   assert.equal(describeEvent("tool.end", { tool: "apply_patch", success: false, durationMs: null }), "✗ apply_patch · failed · ? ms");
   assert.equal(describeEvent("tool.start", { tool: "shell", title: "shell" }), "▶ shell", "a title that repeats the tool is left out");
+});
+
+test("watch detects a pending request added and removed between snapshots and rechecks worker loss", async (t) => {
+  const { store } = storeWithClock(t);
+  const { runId } = store.create({ interactive: true, text: "private" });
+  const read = (cursor, ownerAlive = () => true) => watchRun(store, runId, { cursor, ownerAlive, timeoutMs: 0 });
+  const before = await read();
+  const item = { kind: "approval", id: "977e2a4d-3b45-4819-9e80-1d97355665bd", expiresAt: new Date(Date.now() + 30000).toISOString() };
+  store.updateStatus(runId, { state: "running", pid: 123, controlActive: true, pending: [item] });
+  store.updateStatus(runId, { pending: [] });
+  const after = await read(before.cursor);
+  assert.deepEqual([after.reason, after.pending], ["changed", []]);
+  store.updateStatus(runId, { pending: [] });
+  assert.equal((await read(after.cursor)).reason, "timeout");
+  const end = await read(after.cursor, () => {
+    store.writeResult(runId, { runId, state: "stopped", response: "private" });
+    return false;
+  });
+  assert.deepEqual([end.reason, end.state, end.pending], ["terminal", "stopped", []]);
+  assert.doesNotMatch(JSON.stringify(end), /private/);
+});
+
+test("watch follows pre-revision owners and suppresses expired requests", async (t) => {
+  const { store } = storeWithClock(t);
+  const { runId, files } = store.create({ interactive: true });
+  const read = (cursor) => watchRun(store, runId, { cursor, ownerAlive: () => true, timeoutMs: 0 });
+  const write = (pending) => writeFileSync(files.status, JSON.stringify({
+    runId, state: "running", pid: 123, interactive: true, controlActive: true, pending,
+  }));
+  write([]);
+  const before = await read();
+  const item = { kind: "asyncQuestion", id: "977e2a4d-3b45-4819-9e80-1d97355665bd" };
+  write([{ ...item, expiresAt: new Date(Date.now() + 30000).toISOString() }]);
+  const next = await read(before.cursor);
+  assert.deepEqual([next.reason, next.pending], ["changed", [item]]);
+  write([{ ...item, expiresAt: new Date(0).toISOString() }]);
+  const expired = await read(next.cursor);
+  assert.deepEqual([expired.reason, expired.pending], ["changed", []]);
 });

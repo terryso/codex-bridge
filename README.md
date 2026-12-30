@@ -107,6 +107,7 @@ codex-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `run [text] [选项]` | 跑一个任务，等它结束，打印结果 |
 | `start [text] [选项]` | 在后台跑一个任务，立即返回 `runId` 和接下来几条命令 |
 | `wait [runId] [--timeout S]` | 等后台任务结束并打印结果。省略 runId 表示最近一次 |
+| `watch <runId> --json [--cursor C] [--timeout S]` | 等待待办变化或本轮结束，返回[一份精简快照](docs/result.md)。省略游标时，已有待办立即返回 |
 | `status [runId] [--full]` | 当前状态、交互任务的待办 `pending`、最近 15 行进度、子代理观测及精简结果。旧版完整结果用 `--full` |
 | `answer <runId> <questionId> [-]` | 从 stdin 读纯文本，回答 `pending` 里的一个问题 |
 | `continue <runId> <questionId> [-]` | 仅在调用者确认后，从 stdin 读取普通答案，在原线程开启新一轮（消耗模型额度） |

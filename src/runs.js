@@ -108,12 +108,12 @@ export function processArgs(pid) {
 }
 
 export class RunStore {
-  constructor({ home = bridgeHome(), now = () => new Date() } = {}) {
+  constructor({ home = bridgeHome(), now = () => new Date(), ensureDirectory = true } = {}) {
     this.home = home;
     this.runsDir = join(home, "runs");
     this.now = now;
     // The registry holds prompts, tool inputs and outputs: owner-only.
-    mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
+    if (ensureDirectory) mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
   }
 
   dir(runId) {
@@ -149,7 +149,7 @@ export class RunStore {
       runId,
       state: "starting",
       pid: null,
-      ...(request.interactive ? { interactive: true, controlActive: false, pending: [] } : {}),
+      ...(request.interactive ? { interactive: true, controlActive: false, pending: [], pendingRevision: 0 } : {}),
       sessionId: null,
       cwd: request.cwd,
       mode: request.mode ?? null,
@@ -186,7 +186,13 @@ export class RunStore {
     if (!current) return null;
     const next = { ...current, ...patch, updatedAt: this.now().toISOString() };
     if (current.interactive && next.finishedAt) Object.assign(next, { controlActive: false, pending: [] });
+    if (current.interactive && current.pending !== next.pending) {
+      const previous = new Map((current.pending ?? []).map(({ id, kind }) => [id, kind]));
+      const changed = previous.size !== next.pending.length || next.pending.some(({ id, kind }) => previous.get(id) !== kind);
+      next.pendingRevision = (current.pendingRevision ?? 0) + Number(changed);
+    }
     writeJsonAtomic(this.path(runId, RUN_FILES.status), next);
+    delete next.pendingRevision;
     return next;
   }
 
@@ -211,10 +217,17 @@ export class RunStore {
     writeJsonAtomic(this.path(runId, RUN_FILES.result), result);
   }
 
-  readStatus(runId) {
+  readLifecycle(runId) {
     const status = readJson(this.path(runId, RUN_FILES.status));
     if (!status || typeof status !== "object" || Array.isArray(status)) return status;
     status.pid ??= readJson(this.path(runId, "launcher.json"))?.pid ?? null;
+    return status;
+  }
+
+  readStatus(runId) {
+    const status = this.readLifecycle(runId);
+    if (!status || typeof status !== "object" || Array.isArray(status)) return status;
+    delete status.pendingRevision;
     // Old runs and a worker dying between the append and the checkpoint still have the event log.
     const saved = readJson(this.path(runId, RUN_FILES.activity));
     const activity = saved?.sessionId || status.sessionId ? (saved ?? projectActivity(this.readEvents(runId))) : projectActivity(this.readEvents(runId));

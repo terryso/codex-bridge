@@ -20,6 +20,7 @@ import { MODES } from "./codex/driver.js";
 import { BridgeError } from "./protocol.js";
 import { RunStore, bridgeHome, isProcessAlive, isRunId, processArgs, preview, projectActivity, withActivity } from "./runs.js";
 import { EXIT, FINAL_STATES, errorDocument, exitCodeForState } from "./result.js";
+import { watchRun } from "./watch.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WORKER_FILE = "worker.js";
@@ -43,6 +44,7 @@ Usage:
   codex-bridge run [text] [options]               Run a task, wait, print the result as JSON
   codex-bridge start [text] [options]             Start a task in the background; prints {"runId": ...}
   codex-bridge wait [runId] [--timeout S]         Wait for a background task and print its result
+  codex-bridge watch <runId> --json [--cursor C] [--timeout S]  Wait for pending requests, changes or completion
   codex-bridge status [runId] [--full]            Bounded progress and result summary; --full includes the old result
   codex-bridge answer <runId> <questionId> [-]    Read one non-secret answer from stdin
   codex-bridge continue <runId> <questionId> [-] Explicitly resume the thread in a NEW turn; uses model quota
@@ -84,6 +86,7 @@ Options for run / start:
   --debug                  Also print an error's stack trace to stderr
   --help, --version
 For log: --tail N prints the last N lines (1 to 1000) instead of all.
+For watch: --timeout defaults to 30 seconds (0 = check once, maximum 300).
 
 Exit codes: 0 success | 1 task failed | 2 usage | 3 environment | 4 timeout | 5 stopped | 6 run not found`;
 
@@ -417,6 +420,36 @@ async function commandWait(argv, ctx) {
       return document.exitCode;
     }
     await sleep(POLL_MS);
+  }
+}
+
+async function commandWatch(argv, ctx) {
+  let parsed;
+  try {
+    parsed = parseArgs(argv, {
+      flagOptions: { "--json": "json" },
+      valueOptions: { "--cursor": "cursor", "--timeout": "timeout" },
+      command: "watch",
+    });
+  } catch {
+    throw new BridgeError("Invalid arguments for watch.", { kind: "usage" });
+  }
+  const { options, positionals, seen } = parsed;
+  const [runId] = positionals;
+  const seconds = options.timeout ?? "30";
+  if (!options.json || positionals.length !== 1 || !isRunId(runId)
+      || argv.filter((arg) => arg.startsWith("--")).length !== seen.size
+      || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(seconds) || Number(seconds) > 300) {
+    throw new BridgeError("Watch requires one run id, --json and an optional timeout of 0 to 300 seconds.", { kind: "usage" });
+  }
+  const store = new RunStore({ home: bridgeHome(ctx.env), ensureDirectory: false });
+  try {
+    const snapshot = await watchRun(store, runId, { ownerAlive, cursor: options.cursor, timeoutMs: Number(seconds) * 1000 });
+    ctx.emit(snapshot);
+    return 0;
+  } catch (error) {
+    if (error.kind === "usage" || error.kind === "run-not-found") throw error;
+    throw new BridgeError("Could not read the run or verify its owner.");
   }
 }
 
@@ -768,6 +801,7 @@ const COMMANDS = {
   run: commandRun,
   start: commandStart,
   wait: commandWait,
+  watch: commandWatch,
   status: commandStatus,
   answer: commandControl("answer"),
   continue: commandContinue,

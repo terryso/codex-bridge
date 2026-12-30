@@ -531,6 +531,19 @@ plan 模式的一轮，交出的计划就是 `response`：
 
 `sessionId` 在收到 session 事件后即可从 `status` 读取；`turnId` 在收到 turn.started 后更新。`lastActivityAt` 是最新已记录事件时间，不是心跳；`subagents` 是父线程事件及短时限的 metadata-only thread/read 观测，最多保留最近观测的 50 个，未知角色不猜测。活动记录独立于生命周期状态，worker 崩溃时可从事件日志恢复。`start` 打印的文档里，sessionId 是请求给的那个 id，新线程为 null。
 
+### 等待审批、提问和本轮结束
+
+以下行为以桥接源码和假 app-server 测试为据，未用真实 Codex 实测。对新版本启动的任务执行 `codex-bridge watch <runId> --json [--cursor C] [--timeout S]`。每次只读一份快照。等待默认 30 秒，最多 300 秒，支持小数。设为 0 可立即查询。一次查询成功返回 0，包括等待到期或任务失败。任务退出码仍由 `wait` 返回。
+
+`schema` 为 `codex-bridge/watch/1`。每份快照含 `runId`、`cursor`、`reason`、`terminal`、`state` 和 `pending`。待办只列本地 `id` 和 `kind`，包括 `approval`、`userInput` 和 `asyncQuestion`。异步问题可以出现在 `running` 状态。
+
+1. 首次省略游标。已有待办或出现新待办时，`reason` 为 `pending`。使用 `status` 核对仍然有效的请求、内容、范围及期限，再决定如何回应。
+2. 把上次的 `cursor` 原样传给同一次运行的 `--cursor`。待办集合变化时返回 `changed`，包括待办消失。重连时只返回最新集合，中间多次变化会合并。按本地 id 去重，切勿重发没有确认回执的操作。
+3. `timeout` 只表示查询到期，任务继续。继续等待时带上返回的游标。省略游标可再次查看仍在等待的项目。
+4. `terminal: true` 时 `reason` 为 `terminal`，`pending` 为空。停止等待，调用 `wait` 收取结果。重连仍返回终态。进程丢失时返回 `failed` 和 `error.kind: worker-lost`。已完成轮次的未答异步问题另有 `taskState: waiting_for_input`，续接已被认领时为 `continuation_claimed`。
+
+`events.ndjson` 含文本，部分撤销和到期事件也没有待办 id。桥接把集合版本和待办一起写入 `status.json`，监听目录中的原子替换，定时复核进程和结果。它不重放日志，不发送控制请求。游标还含待办摘要。旧进程只靠摘要区分集合，无法识别两次读取之间先增加又撤销的待办。
+
 ### 交互任务的待办和回执
 
 本节按桥接源码和 [CLI 的假服务测试](../test/unit/interactive.test.js) 说明，真实 Codex 未实测。交互只增加运行中的状态以及嵌套的记录内容，最终结果仍用原来的 `codex-bridge/run-result/1`。

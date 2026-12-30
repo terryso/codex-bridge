@@ -107,6 +107,7 @@ Rules for an agent:
 | `run [text] [options]` | Runs a task, waits for the end, and prints the result |
 | `start [text] [options]` | Runs a task in the background and returns `runId` at once, with the commands that come next |
 | `wait [runId] [--timeout S]` | Waits for a background task and prints the result. Without a runId it takes the latest run |
+| `watch <runId> --json [--cursor C] [--timeout S]` | Wait for pending changes or turn completion and return [one small snapshot](docs/result.md). Without a cursor, existing requests return immediately |
 | `status [runId] [--full]` | Current state, `pending` requests for interactive runs, last 15 progress lines, observed subagents and bounded result. Use `--full` for the old full result |
 | `answer <runId> <questionId> [-]` | Reads plain text from stdin to answer one question in `pending` |
 | `continue <runId> <questionId> [-]` | With explicit caller authorization, read a non-secret answer from stdin and start a new turn on the original thread (uses model quota) |

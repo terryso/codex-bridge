@@ -2,7 +2,7 @@
 // Nothing in this suite uses a Codex installation or the user's registry.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -82,10 +82,89 @@ function sandbox(t, { capture = true } = {}) {
       assert.equal(text.includes(marker), false, "control or account data appeared in CLI output or records");
     }
   }
-  return { cli, start, status, frames, checkPrivate };
+  return { cli, start, status, frames, checkPrivate, env };
 }
 
 const pending = (count) => (s) => s.pending?.length === count && Boolean(s.turnId);
+
+test("watch wakes for a new approval, replays without sending, and stays terminal", async (t) => {
+  const { cli, start, status, frames, checkPrivate, env } = sandbox(t);
+  env.FAKE_CODEX_SCENARIO = "scenario:slow-start 750";
+  const { runId, files } = await start("approval private-command-931", "--record-wire");
+  const watch = (...args) => cli(["watch", runId, "--json", "--compact", ...args]);
+  const before = await watch("--timeout", "0");
+  assert.equal(before.reason, "timeout");
+  assert.equal(before.terminal, false);
+  assert.deepEqual(before.pending, []);
+  const [first, second] = await Promise.all([watch(), watch("--cursor", before.cursor)]);
+  const s = await status(runId, pending(1));
+  const id = s.pending[0].id;
+  assert.equal("pendingRevision" in s, false);
+  assert.deepEqual(first, {
+    schema: "codex-bridge/watch/1", runId, cursor: first.cursor, reason: "pending",
+    state: "waiting_for_approval", pending: [{ id, kind: "approval" }], terminal: false,
+  });
+  assert.deepEqual(second, { ...first, reason: "changed" });
+  assert.notEqual(before.cursor, first.cursor);
+  const line = readFileSync(files.events, "utf8").split("\n").find((line) => line.includes('"action":"pending"'));
+  assert.ok(line);
+  appendFileSync(files.events, line + "\n");
+  assert.deepEqual(await watch(), first);
+  assert.deepEqual(await watch("--cursor", before.cursor), second);
+  assert.deepEqual(await watch("--cursor", first.cursor, "--timeout", "0.08"), { ...first, reason: "timeout" });
+  assert.equal(frames().some((f) => f.result?.decision), false);
+  const next = watch("--cursor", first.cursor);
+  await cli(["deny", runId, id]);
+  const wake = await next;
+  assert.deepEqual(wake.pending, []);
+  const end = wake.terminal ? wake : await watch("--cursor", wake.cursor);
+  assert.deepEqual([end.terminal, end.state, end.reason], [true, "completed", "terminal"]);
+  assert.deepEqual(await watch("--cursor", first.cursor), end);
+  assert.deepEqual(await watch("--cursor", end.cursor), end);
+  assert.ok(!JSON.stringify(end).includes("private-command-931"));
+  const result = await cli(["wait", runId]);
+  assert.equal(result.schema, "codex-bridge/run-result/1");
+  assert.equal("cursor" in result, false);
+  await cli(["approve", runId, id], undefined, "refused");
+  assert.deepEqual(frames().filter((f) => f.result?.decision).map((f) => f.result), [{ decision: "decline" }]);
+  checkPrivate(runId);
+});
+
+test("watch coalesces mixed requests and never revives an old pending set", async (t) => {
+  const { cli, start, status, frames } = sandbox(t);
+  const { runId } = await start("parallel");
+  const s = await status(runId, pending(2));
+  const first = await cli(["watch", runId, "--json"]);
+  assert.deepEqual(first.pending, s.pending.map(({ id, kind }) => ({ id, kind })));
+  const [question, approval] = first.pending;
+  await cli(["deny", runId, approval.id]);
+  const changed = await cli(["watch", runId, "--json", "--cursor", first.cursor]);
+  assert.deepEqual([changed.reason, changed.state, changed.pending], ["changed", "waiting_for_input", [question]]);
+  await cli(["answer", runId, question.id], "reply-134");
+  await cli(["wait", runId]);
+  const final = await cli(["watch", runId, "--json", "--cursor", first.cursor]);
+  assert.deepEqual([final.terminal, final.pending], [true, []]);
+  assert.equal(frames().filter((f) => f.result?.answers).length, 1);
+  assert.doesNotMatch(JSON.stringify(final), /reply-134|Which file|pwd/);
+});
+
+test("watch validates run and cursor, and keeps completed async input separate", async (t) => {
+  const { cli, start } = sandbox(t);
+  const { runId } = await start("async-terminal");
+  await cli(["wait", runId]);
+  const end = await cli(["watch", runId, "--json"]);
+  assert.deepEqual([end.terminal, end.pending, end.state, end.taskState], [true, [], "completed", "waiting_for_input"]);
+  assert.doesNotMatch(JSON.stringify(end), /fictitious|Alpha/);
+  const other = await cli(["run", "scenario:echo"]);
+  for (const args of [[], [runId], ["--json"], ["--json", "../private-value"], [runId, "--json", "extra"],
+    [runId, "--json", "--cursor", "private-value"], [other.runId, "--json", "--cursor", end.cursor],
+    ...["-1", "301", "NaN", ""].map((value) => [runId, "--json", "--timeout", value])]) {
+    const doc = await cli(["watch", ...args], undefined, 2);
+    assert.equal(doc.error.kind, "usage");
+    assert.doesNotMatch(JSON.stringify(doc), /private-value/);
+  }
+  assert.equal((await cli(["watch", other.runId, "--json"])).state, "completed");
+});
 
 test("run keeps one RPC open until the last answer, including concurrent duplicate answers", async (t) => {
   const { cli, status, frames, checkPrivate } = sandbox(t);
@@ -195,6 +274,8 @@ test("a wait deadline leaves approval open, its own deadline interrupts without 
   await cli(["wait", runId, "--timeout", "0.01"], undefined, 4);
   assert.equal((await status(runId)).state, "waiting_for_approval");
   const result = await cli(["wait", runId], undefined, 4);
+  const ended = await cli(["watch", runId, "--json"]);
+  assert.deepEqual([ended.terminal, ended.state, ended.pending], [true, "timeout", []]);
   assert.equal(result.stopReason, "timeout");
   await cli(["approve", runId, approval.id], undefined, "refused");
   assert.equal(frames().filter((frame) => frame.method === "turn/interrupt").length, 1);
@@ -227,7 +308,10 @@ test("a dead worker cannot receive approvals or leave actionable pending entries
   const lost = await status(runId, (s) => !s.alive);
   assert.deepEqual(lost.pending, []);
   await cli(["approve", runId, s.pending[0].id], undefined, "refused");
+  const loss = await cli(["watch", runId, "--json"]);
+  assert.deepEqual([loss.reason, loss.error.kind, loss.pending], ["terminal", "worker-lost", []]);
   assert.equal((await cli(["wait", runId], undefined, 1)).error.kind, "worker-lost");
+  assert.deepEqual(await cli(["watch", runId, "--json", "--cursor", loss.cursor]), loss);
 });
 
 test("an async question accepts a steer, never a reverse RPC or a new turn", async (t) => {
