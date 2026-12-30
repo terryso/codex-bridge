@@ -7,6 +7,7 @@
 import { BridgeError, AppServerClient, DEFERRED } from "../protocol.js";
 import { asyncQuestionEntry, autoReviewEntry, interactiveHandlers } from "./host.js";
 import { createItemTracker, toolEvent } from "./items.js";
+import { matchesWorkspace } from "./scoped-approval.js";
 
 /** `clientInfo.name`. It becomes the thread's `originator` (log-turn-0.171.0.ndjson L12). */
 export const CLIENT_NAME = "codex-bridge";
@@ -216,6 +217,7 @@ export async function openThread(client, { cwd, threadId, mode, model, thoughtLe
   // The level the caller asked for goes out with every turn of this thread: `turn/start` is where Codex
   // takes it, for that turn and the later ones (docs/protocol.md §2).
   settingsOf(client).set(thread.id, {
+    scopeCwd: !threadId && mode === "build" && approvalsReviewer === "user" && !inPlanMode && matchesWorkspace(answer, cwd) ? cwd : null,
     model: answer.model ?? null,
     effort: thoughtLevel ?? answer.reasoningEffort ?? null,
     askedEffort: thoughtLevel ?? null,
@@ -432,7 +434,7 @@ export async function runTurn(
     const item = params.item;
     switch (method) {
       case "item/started":
-        tracker.start(item);
+        tracker.start(item, params);
         if (item?.type === "collabAgentToolCall") emitSubagents(item, false);
         emitTool("tool.start", item, true);
         return;
@@ -492,7 +494,10 @@ export async function runTurn(
     // resolves. Preserve their order relative to withdrawals and completion.
     client.handlers = { ...handlers, ...interactiveHandlers((_params, message) => {
       if (turnId) control.reverse(message);
-      else queue.push(() => control.reverse(message));
+      else {
+        const receivedAt = Date.now();
+        queue.push(() => control.reverse(message, receivedAt));
+      }
       return DEFERRED;
     }) };
   }
@@ -545,7 +550,10 @@ export async function runTurn(
       throw new BridgeError("No active turn for interactive control", { kind: "protocol" });
     }
     emit("turn.started", { turnId });
-    control?.begin({ threadId, turnId, client, record, tracker, stop: requestStop, deadline: timeoutMs ? startedAt + timeoutMs : Infinity });
+    control?.begin({
+      threadId, turnId, client, record, tracker, stop: requestStop, deadline: timeoutMs ? startedAt + timeoutMs : Infinity,
+      scopeCwd: mode === "build" && !settled && !stopReason && !signal?.aborted ? settings.scopeCwd : null,
+    });
     for (const dispatch of queue.splice(0)) dispatch();
     // The stop landed while turn/start was in flight. It reaches the turn that is running now, once.
     if (stopReason) deliverStop();

@@ -172,13 +172,25 @@ export function createItemTracker() {
   const items = new Map(); // item id → { type, item, startedAtMs, completedAtMs, finished }
   const finished = []; // item ids, in the order their item/completed arrived
   const gathered = new Map(); // item id → what its deltas brought, kept for an item that never completes
+  const requested = new Set();
 
   const entryOf = (item) => ({ type: item.type, item, startedAtMs: item.startedAtMs ?? null, completedAtMs: null, finished: false });
 
   return {
-    start(item) {
+    start(item, notification) {
       if (!item?.id) return;
-      items.set(item.id, entryOf(item));
+      const entry = entryOf(item);
+      if (!items.has(item.id)) entry.start = notification;
+      items.set(item.id, entry);
+    },
+
+    // A fresh RPC id can still be a retry of an earlier request for the same
+    // item. A second start, any output, or completion also disqualifies it.
+    takeApprovalStart(itemId) {
+      if (requested.has(itemId)) return;
+      requested.add(itemId);
+      const entry = items.get(itemId);
+      if (entry?.start) return () => items.get(itemId) === entry && !gathered.has(itemId) ? entry.start : null;
     },
 
     complete(item) {

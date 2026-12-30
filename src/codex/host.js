@@ -90,6 +90,7 @@ export function permissionWarnings(permissions) {
   const refusedHere = permissions.filter((entry) => entry.decision === "deny" && String(entry.decidedBy).startsWith("policy:"));
   const refusedByHook = permissions.filter((entry) => entry.decision === "deny" && entry.decidedBy === "hook");
   const approvedHere = permissions.filter((entry) => entry.decision === "allow" && entry.decidedBy === "policy:allow");
+  const once = permissions.find((entry) => String(entry.decidedBy).startsWith("policy:once"));
   const reviewed = permissions.filter((entry) => entry.decidedBy === "codex:auto_review");
 
   if (refusedHere.length) {
@@ -109,6 +110,9 @@ export function permissionWarnings(permissions) {
         `Approved: ${listCalls(approvedHere)}.`,
     );
   }
+  if (once) warnings.push(once.decidedBy === "policy:once"
+    ? `--approve-once approved one command without waiting for a person: ${describeCall(once)}.`
+    : `--approve-once attempted an approval but delivery is unknown: ${describeCall(once)}.`);
   if (reviewed.length) {
     const approved = reviewed.filter((entry) => entry.decision === "allow");
     const refused = reviewed.filter((entry) => entry.decision === "deny");

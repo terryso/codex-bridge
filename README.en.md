@@ -133,6 +133,7 @@ Options of `run` and `start`:
 | `--thought-level <level>` | The reasoning level, one the model takes. The default is the level Codex gives that model |
 | `--permission-policy <allow\|deny>` | How to answer approval requests that reach the unattended bridge. The default is `allow` |
 | `--interactive` | Enables local control. Waits for the caller to answer blocking questions and decide approvals. Cannot be combined with `--permission-policy` |
+| `--approve-once <command>` | New interactive tasks only. Preapprove one [macOS stat check](docs/unattended.md) of an existing workspace artifact. Other requests follow the interactive flow |
 | `--interaction-timeout <sec>` | Only with `--interactive`. Seconds to wait per request, 300 by default. Must be greater than 0 and at most 86400 |
 | `--approvals-reviewer <user\|auto_review\|guardian_subagent>` | Who looks at approval requests first. By default it is not sent, and the `approvals_reviewer` of your Codex stays |
 | `--timeout <sec>` | Stops the task after the timeout. `0` means no limit, and it is the default. It can be a decimal |

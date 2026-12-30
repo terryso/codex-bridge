@@ -2,7 +2,7 @@
 // Nothing in this suite uses a Codex installation or the user's registry.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -82,7 +82,7 @@ function sandbox(t, { capture = true } = {}) {
       assert.equal(text.includes(marker), false, "control or account data appeared in CLI output or records");
     }
   }
-  return { cli, start, status, frames, checkPrivate, env };
+  return { cli, start, status, frames, checkPrivate, env, cwd: realpathSync.native(cwd) };
 }
 
 const pending = (count) => (s) => s.pending?.length === count && Boolean(s.turnId);
@@ -491,4 +491,94 @@ test("explicit continuation refuses a thread advanced elsewhere before any new t
   assert.equal(rejected.error.kind, "continuation-unavailable");
   assert.equal(frames().filter((f) => f.method === "turn/start").length, 2);
   assert.equal(frames().filter((f) => f.method === "turn/steer").length, 0);
+});
+
+const statExport = "/usr/bin/stat -f %z F1.png";
+function probeOptions(cwd, command = statExport) {
+  return ["--cwd", cwd, "--mode", "build", "--approvals-reviewer", "user", "--approve-once", command];
+}
+
+test("the same probe waits by default, gets one scoped accept, then waits again", { skip: process.platform !== "darwin" }, async (t) => {
+  const { cwd, cli, start, frames, checkPrivate } = sandbox(t);
+  writeFileSync(join(cwd, "F1.png"), "fake-export");
+  const args = probeOptions(cwd);
+  const plain = await start("probe", ...args.slice(0, -2));
+  const before = await cli(["watch", plain.runId, "--json"]);
+  assert.equal(before.pending[0].kind, "approval");
+  await cli(["deny", plain.runId, before.pending[0].id]);
+  assert.equal((await cli(["wait", plain.runId])).permissions[0].decidedBy, "interactive");
+
+  const { runId, files } = await start("probe repeat", ...args, "--record-wire");
+  assert.doesNotMatch(readFileSync(files.request, "utf8"), /F1.png|approveOnce|scope/);
+  const after = await cli(["watch", runId, "--json", "--timeout", "5"]);
+  assert.equal(after.pending.length, 1, JSON.stringify(after));
+  assert.deepEqual(frames().filter((f) => f.result?.decision).map((f) => f.result), [{ decision: "decline" }, { decision: "accept" }]);
+  await cli(["deny", runId, after.pending[0].id]);
+  const result = await cli(["wait", runId]);
+  assert.deepEqual(result.permissions.map((p) => [p.requestId, p.decision, p.decidedBy]), [[0, "allow", "policy:once"], [1, "deny", "interactive"]]);
+  assert.ok(result.warnings.some((s) => s.includes("--approve-once")));
+  assert.equal(frames().filter((f) => f.result?.decision).length, 3);
+  checkPrivate(runId);
+});
+
+test("foreground scoped approval needs the exact test artifact and active thread settings", { skip: process.platform !== "darwin" }, async (t) => {
+  const { cwd, cli, env } = sandbox(t);
+  mkdirSync(join(cwd, "F1.xcresult"));
+  const args = ["run", "scenario:probe result", "--interactive", "--interaction-timeout", "1",
+    ...probeOptions(cwd, "/usr/bin/stat -f %HT F1.xcresult")];
+  const result = await cli(args);
+  assert.deepEqual(result.permissions.map((p) => p.decidedBy), ["policy:once"]);
+  env.FAKE_CODEX_SETTINGS = JSON.stringify({ sandbox: { type: "dangerFullAccess" } });
+  const changed = await cli(args, undefined, 4);
+  assert.equal(changed.permissions[0].decision, "deny");
+});
+
+test("forged argv, swapped files and symlinks stay interactive", { skip: process.platform !== "darwin" }, async (t) => {
+  const { cwd, cli, start, frames } = sandbox(t);
+  const target = join(cwd, "F1.png");
+  writeFileSync(target, "fake-export");
+  for (const variant of ["forged", "replaced", "symlink"]) {
+    const { runId } = await start(variant === "forged" ? "probe forged" : "probe hold", ...probeOptions(cwd));
+    const watch = () => cli(["watch", runId, "--json", "--timeout", "5"]);
+    if (variant !== "forged") {
+      const [question] = (await watch()).pending;
+      const saved = join(cwd, variant + ".png");
+      renameSync(target, saved);
+      if (variant === "replaced") writeFileSync(target, "replacement");
+      else symlinkSync(saved, target);
+      await cli(["answer", runId, question.id], "ready");
+    }
+    const [approval] = (await watch()).pending;
+    assert.equal(approval.kind, "approval");
+    await cli(["deny", runId, approval.id]);
+    assert.equal((await cli(["wait", runId])).permissions[0].decision, "deny");
+  }
+  assert.equal(frames().some((f) => f.result?.decision === "accept"), false);
+});
+
+test("invalid scope never starts a task or echoes the rejected command", async (t) => {
+  const { cwd, cli } = sandbox(t);
+  writeFileSync(join(cwd, "F1.png"), "fake-export");
+  const alias = join(cwd, "alias");
+  symlinkSync(cwd, alias);
+  const args = probeOptions(cwd);
+  for (const options of [
+    args, ["--interactive", ...args, "--session", "past"],
+    ["--interactive", ...args, "--approve-once", statExport],
+    ["--interactive", ...probeOptions(alias)], ["--interactive", ...probeOptions(cwd + "/.")],
+    ["--interactive", ...probeOptions(cwd, "sh private-value.sh")],
+  ]) {
+    const failure = await cli(["start", "scenario:probe", ...options], undefined, 2);
+    assert.equal(failure.error.kind, "usage");
+    assert.doesNotMatch(JSON.stringify(failure), /private-value/);
+  }
+  assert.equal((await cli(["list"])).total, 0);
+});
+
+test("a scoped probe withdrawn in the turn/start batch sends no decision", { skip: process.platform !== "darwin" }, async (t) => {
+  const { cwd, cli, frames } = sandbox(t);
+  writeFileSync(join(cwd, "F1.png"), "fake-export");
+  const result = await cli(["run", "scenario:probe withdraw", "--interactive", ...probeOptions(cwd)]);
+  assert.equal(result.permissions[0].decidedBy, "interactive:withdrawn");
+  assert.equal(frames().some((frame) => frame.result?.decision), false);
 });

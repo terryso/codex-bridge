@@ -9,6 +9,7 @@ export function parseArgs(argv, { valueOptions = {}, flagOptions = {}, command =
   const options = {};
   const positionals = [];
   const seen = new Set();
+  let duplicate = false;
   // An option with a positional before it and another after it: `run fix the --quiet flag`.
   // Parsing cannot tell whether the words around it were meant as text.
   let optionAfterText = null;
@@ -42,6 +43,7 @@ export function parseArgs(argv, { valueOptions = {}, flagOptions = {}, command =
       } else {
         fail(`Unknown option "${name}" for ${command}.`);
       }
+      if (seen.has(name)) duplicate = true;
       seen.add(name);
       optionAfterText ??= positionals.length ? name : null;
       continue;
@@ -49,7 +51,7 @@ export function parseArgs(argv, { valueOptions = {}, flagOptions = {}, command =
     positionals.push(token);
     straddling ??= optionAfterText;
   }
-  return { options, positionals, seen, straddling };
+  return { options, positionals, seen, straddling, duplicate };
 }
 
 const VALUE_OPTIONS = {
@@ -58,6 +60,7 @@ const VALUE_OPTIONS = {
   "--session": "sessionId",
   "--model": "model",
   "--thought-level": "thoughtLevel",
+  "--approve-once": "approveOnce",
   "--permission-policy": "permissionPolicy",
   "--approvals-reviewer": "approvalsReviewer",
   "--timeout": "timeout",
@@ -75,7 +78,7 @@ const FLAG_OPTIONS = {
 
 /** Parses the options shared by `run` and `start`. */
 export function parseTaskArgs(argv, command) {
-  const { options, positionals, straddling } = parseArgs(argv, { valueOptions: VALUE_OPTIONS, flagOptions: FLAG_OPTIONS, command });
+  const { options, positionals, straddling, duplicate } = parseArgs(argv, { valueOptions: VALUE_OPTIONS, flagOptions: FLAG_OPTIONS, command });
   if (straddling) {
     // Left alone, the option would be taken as an option and the words around it as a shorter
     // task: `run fix the --quiet flag` ran "fix the flag" and exited 0 (measured 2026-12-11).
@@ -92,6 +95,10 @@ export function parseTaskArgs(argv, command) {
   }
   let timeoutMs;
   let interactionTimeoutMs;
+  if (options.approveOnce !== undefined && (duplicate || !options.interactive || options.mode !== "build" ||
+      options.approvalsReviewer !== "user" || !options.cwd || options.sessionId !== undefined)) {
+    throw new BridgeError("--approve-once requires a new --interactive task with --mode build, --approvals-reviewer user, explicit --cwd and no duplicate options.", { kind: "usage" });
+  }
   if (options.interactionTimeout !== undefined && !options.interactive) {
     throw new BridgeError("--interaction-timeout requires --interactive.", { kind: "usage" });
   }
@@ -132,6 +139,7 @@ export function parseTaskArgs(argv, command) {
     model: options.model,
     thoughtLevel: options.thoughtLevel,
     permissionPolicy: options.permissionPolicy,
+    ...(options.approveOnce !== undefined ? { approveOnce: options.approveOnce } : {}),
     ...(options.interactive ? { interactive: true, interactionTimeoutMs } : {}),
     // Its value is checked with the rest of the request (validateRequest in bridge.js): the library takes it too.
     approvalsReviewer: options.approvalsReviewer,

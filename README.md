@@ -133,6 +133,7 @@ codex-bridge run "给刚才的改动补一个单元测试" --cwd ~/code/my-repo 
 | `--thought-level <level>` | 思考档位，模型接受的其中一个。默认是 Codex 给这个模型配的档位 |
 | `--permission-policy <allow\|deny>` | 无人值守时怎样应答到达桥接的审批请求。默认 `allow` |
 | `--interactive` | 启用本机交互控制，等待调用方处理阻塞问题和审批。与 `--permission-policy` 互斥 |
+| `--approve-once <command>` | 仅限新交互任务。为指定工作区的一个已有产物预先批准一次 [macOS stat 检查](docs/unattended.md)。未命中时沿用交互流程 |
 | `--interaction-timeout <sec>` | 仅用于 `--interactive`。每个请求的等待秒数，默认 300，须大于 0 且不超过 86400 |
 | `--approvals-reviewer <user\|auto_review\|guardian_subagent>` | 谁先看审批请求。默认不发，沿用你 Codex 里的 `approvals_reviewer` |
 | `--timeout <sec>` | 超时后中止任务。`0` 表示不限，这是默认值。可以是小数 |

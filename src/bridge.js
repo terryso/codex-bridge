@@ -47,6 +47,9 @@ export const isDirectory = (path) => {
  * `executeTask` runs this too, for callers of the library.
  */
 export function validateRequest(request) {
+  if (request.approveOnce !== undefined) {
+    throw new BridgeError("--approve-once is CLI-only. Use onPermission for library decisions.", { kind: "usage" });
+  }
   if (!String(request.text ?? "").trim()) {
     throw new BridgeError("No task text given. Pass it as an argument, with --file <path>, or pipe it on stdin with `-`.", { kind: "usage" });
   }

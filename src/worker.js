@@ -10,7 +10,16 @@ import { createReporter } from "./reporter.js";
 
 export async function runWorker(runId, { env = process.env } = {}) {
   const store = new RunStore({ home: bridgeHome(env) });
-  const request = store.readRequest(runId);
+  let launch;
+  if (process.send) {
+    launch = await new Promise((resolve) => {
+      process.once("message", resolve);
+      process.once("disconnect", () => resolve(null));
+    });
+    if (process.connected) process.disconnect();
+    if (launch?.runId !== runId || !launch.request?.interactive || !launch.scope) return 2;
+  }
+  const request = launch ? launch.request : store.readRequest(runId);
   if (!request) return 2;
   request.runId = runId;
   const logFd = store.openLog(runId);
@@ -36,7 +45,7 @@ export async function runWorker(runId, { env = process.env } = {}) {
     appendWire: request.recordWire ? (line) => appendFileSync(wirePath, line, { mode: 0o600 }) : undefined,
   });
 
-  const result = await executeOwned(request, store, { env, onEvent: reporter.onEvent, signal: controller.signal });
+  const result = await executeOwned(request, store, { env, onEvent: reporter.onEvent, signal: controller.signal, scope: launch?.scope });
   reporter.finish(result);
   result.files = store.files(runId);
   store.writeResult(runId, result);

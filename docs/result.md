@@ -236,7 +236,7 @@ Codex 的协议不说明一轮写了哪些文件：模型用 shell 写了文件�
 | `itemId` | 请求针对的条目，与 `toolCalls[].toolCallId` 对得上 |
 | `availableDecisions` | Codex 列出的可选应答，原样。审查者的决定里是 `null` |
 | `decision` | `allow` 或 `deny` |
-| `decidedBy` | `policy:allow` 和 `policy:deny` 来自无人值守策略，`hook` 来自 `onPermission`，`codex:auto_review` 来自 Codex 的审查者。`interactive` 表示已写出调用方的决定。`interactive:<原因>` 表示请求结束或写入异常，见下文 |
+| `decidedBy` | `policy:allow` 和 `policy:deny` 来自无人值守策略。`policy:once` 表示已写出[单次授权](unattended.md)的决定，带原因后缀表示发送未确认。`hook` 来自 `onPermission`，`codex:auto_review` 来自 Codex 的审查者。`interactive` 表示已写出调用方的决定。`interactive:<原因>` 表示请求结束或写入异常，见下文 |
 
 一条被拒绝的补丁审批，来自假 app-server：
 

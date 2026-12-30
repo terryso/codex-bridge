@@ -4,7 +4,7 @@ import { TurnControl } from "./codex/interactive.js";
 import { listenControl } from "./control-socket.js";
 import { errorDocument } from "./result.js";
 
-export async function executeOwned(request, store, { env, signal, onEvent, privateTexts = [] }) {
+export async function executeOwned(request, store, { env, signal, onEvent, privateTexts = [], scope }) {
   const { runId } = request;
   let close;
   let control;
@@ -14,7 +14,7 @@ export async function executeOwned(request, store, { env, signal, onEvent, priva
       control = new TurnControl({
         runId, timeoutMs: request.interactionTimeoutMs,
         checkpoint: (patch) => store.updateStatus(runId, patch),
-        emit: report, privateTexts,
+        emit: report, privateTexts, scope,
       });
       close = await listenControl(runId, (frame) => control.handle(frame));
       report("control", { runId, action: "listening" });

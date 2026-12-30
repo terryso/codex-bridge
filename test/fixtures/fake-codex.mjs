@@ -25,6 +25,7 @@
 //   permissions                 the model asks for more permissions: item/permissions/requestApproval
 //   user-input                  item/tool/requestUserInput with two questions, isBlocking true
 //   secret-input                a blocking question the host must never expose
+//   probe [repeat|forged|result|hold|withdraw]   synthetic direct stat request. No program is executed.
 //   parallel [cancel]           approvals for other turns, then one approval and one question at once.
 //                               With cancel the server withdraws the question after the approval
 //   steer [reject|unsupported|mismatch|late|no-ack|exit]
@@ -693,6 +694,39 @@ const SCENARIOS = {
     endTurn(ctx, { status: Object.keys(answer.result?.answers ?? {}).length ? "failed" : "completed" });
   },
 
+  async probe(ctx) {
+    const command = ctx.arg === "result" ? "/usr/bin/stat -f %HT F1.xcresult" : "/usr/bin/stat -f %z F1.png";
+    const commandActions = [{ type: "unknown", command }];
+    if (ctx.arg === "hold") {
+      const input = await reverse("item/tool/requestUserInput", {
+        threadId: ctx.threadId, turnId: ctx.turnId, itemId: uid("ask"),
+        questions: [{ id: "ready", isSecret: false, question: "Ready?" }],
+      });
+      notify("serverRequest/resolved", { threadId: ctx.threadId, requestId: input.id });
+    }
+    for (let i = 0; i < (ctx.arg === "repeat" ? 2 : 1); i++) {
+      const started = startItem(ctx, commandItem(ctx, { command, commandActions }));
+      const requestId = nextReverseId;
+      const decision = approvalFlow(ctx, {
+        method: "item/commandExecution/requestApproval", started,
+        requestParams: {
+          threadId: ctx.threadId, turnId: ctx.turnId, itemId: started.id, startedAtMs: started.startedAtMs,
+          kind: "command", environmentId: "local", cwd: ctx.thread.cwd, command, commandActions,
+          proposedExecpolicyAmendment: ctx.arg === "forged" ? ["/bin/sh", "-c", command + "; other"] : command.split(" "),
+          availableDecisions: ["accept", "cancel"],
+        },
+        accepted: { status: "completed", exitCode: 0 },
+      });
+      if (ctx.arg === "withdraw") {
+        reverseAnswers.delete(requestId);
+        notify("serverRequest/resolved", { threadId: ctx.threadId, requestId });
+        break;
+      }
+      if (await decision === "cancelled") return;
+    }
+    endTurn(ctx, { status: "completed" });
+  },
+
   // Synthetic races. Invalid requests must never reach a person or fall back to policy:allow.
   async parallel(ctx) {
     const { threadId, turnId } = ctx;
@@ -1107,13 +1141,13 @@ const methods = {
     // turn is then `hang`, so there is something to interrupt when the answer comes.
     if (name === "slow-turn") await sleep(Number(ctx.arg) || 0);
     // `burst`: the answer and the frames up to the turn's first pause go out in one write below.
-    if (name === "burst" || name === "parallel") outbox = [];
+    if (name === "burst" || name === "parallel" || name === "probe") outbox = [];
     reply(requestId, { turn });
     notify("thread/status/changed", { threadId: thread.id, status: { type: "active", activeFlags: [] } });
     notify("turn/started", { threadId: thread.id, turn: { ...turn, startedAt: ctx.startedAt } });
     activeTurns.set(thread.id, { turnId: ctx.turnId, ctx, name, answerInterrupt: null, onInterrupt: null, interruptRequestId: null });
     // On a real turn transition the server cancels its unanswered RPCs (docs/protocol.md §2).
-    if (["user-input", "approval", "file-change-approval", "permissions", "parallel", "secret-input"].includes(name)) {
+    if (["user-input", "approval", "file-change-approval", "permissions", "parallel", "secret-input", "probe"].includes(name)) {
       void hangUntilInterrupted(ctx);
     }
     const scenario = SCENARIOS[planning && !name.startsWith("async-") ? "plan" : name === "burst" ? "echo" : name === "slow-turn" ? "hang" : name];

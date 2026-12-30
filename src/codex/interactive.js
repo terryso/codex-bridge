@@ -4,6 +4,7 @@
 // another connection, or be shared by every question of a single reverse RPC.
 import { randomUUID } from "node:crypto";
 import { interactiveApproval } from "./host.js";
+import { matchesScope } from "./scoped-approval.js";
 
 const MAX_PENDING = 16;
 const MAX_DETAIL_BYTES = 3072;
@@ -39,8 +40,10 @@ export class TurnControl {
   #finishReason = null;
   #lifetime = new AbortController();
   #steering = false;
+  #scope;
 
-  constructor({ runId, timeoutMs, checkpoint, emit, privateTexts = [] }) {
+  constructor({ runId, timeoutMs, checkpoint, emit, privateTexts = [], scope }) {
+    this.#scope = scope;
     this.runId = runId;
     this.timeoutMs = timeoutMs;
     this.checkpoint = checkpoint;
@@ -49,7 +52,8 @@ export class TurnControl {
     for (const text of privateTexts) this.#submitted.add(text);
   }
 
-  begin({ threadId, turnId, client, record, stop, tracker, deadline }) {
+  begin({ threadId, turnId, client, record, stop, tracker, deadline, scopeCwd }) {
+    if (!scopeCwd || scopeCwd !== this.#scope?.cwd) this.#scope = null;
     Object.assign(this, { threadId, turnId, client, record, stop, tracker, deadline });
     this.active = true;
     this.#publish();
@@ -92,7 +96,7 @@ export class TurnControl {
   }
 
   // In particular, never show a partial command and then let it be approved.
-  #add(group, items) {
+  #canAdd(group, items) {
     if (!items.length || items.length + this.#pending.size + (group.kind === "asyncQuestion" ? this.#deferred.size + this.#asyncWrites.size : 0) > MAX_PENDING) return false;
     for (const { key, view } of items) {
       const detail = JSON.stringify({ key, view });
@@ -103,10 +107,13 @@ export class TurnControl {
       // Reserve room for the envelope too, including escaped routing ids.
       if (Buffer.byteLength(JSON.stringify([this.threadId, this.turnId, view])) > 3700) return false;
     }
-    const until = Math.min(Date.now() + this.timeoutMs, this.deadline);
+    return true;
+  }
+
+  #add(group, items, until = Math.min(Date.now() + this.timeoutMs, this.deadline)) {
+    group.until = until;
     const expiresAt = new Date(until).toISOString();
     group.ids = new Set();
-    group.until = until;
     const tick = () => {
       if (until <= Date.now()) this.#expire();
       else group.timer = setTimeout(tick, until - Date.now());
@@ -119,7 +126,6 @@ export class TurnControl {
       this.#event("pending", { id: meta.id, kind: group.kind, expiresAt });
     }
     this.#publish();
-    return true;
   }
 
   #release(group) {
@@ -130,7 +136,8 @@ export class TurnControl {
 
   #record(group, reason, allow = false) {
     if (group.kind === "approval") {
-      const entry = group.approval.entry(allow, reason === "sent" ? "interactive" : `interactive:${reason}`);
+      const source = group.source ?? "interactive";
+      const entry = group.approval.entry(allow, reason === "sent" ? source : `${source}:${reason}`);
       this.record.permissions.push(entry);
       this.emit("permission", entry);
     } else {
@@ -158,12 +165,14 @@ export class TurnControl {
     }
   }
 
-  reverse(message) {
+  reverse(message, receivedAt = Date.now()) {
     const { id, method, params: p = {} } = message;
+    if (this.#scope) this.#expire();
+    const routed = this.active && p?.threadId === this.threadId && p.turnId === this.turnId && validId(p.itemId);
     // A duplicate id must not answer (and thereby cancel) the first RPC.
     if (this.#seen.has(id) || !(Number.isSafeInteger(id) || validId(id))) return;
     this.#seen.add(id);
-    if (!this.active || p?.threadId !== this.threadId || p.turnId !== this.turnId || !validId(p.itemId)) {
+    if (!routed) {
       this.#event("wrong-route");
       return this.client.respondError(id, -32600, "Request does not match the active turn");
     }
@@ -183,11 +192,40 @@ export class TurnControl {
       group = { kind: "approval", requestId: id, approval };
       items = [{ view: approval.view }];
     }
-    if (!this.#add(group, items)) {
+    if (this.#scope && method === "item/commandExecution/requestApproval") {
+      const currentStart = this.tracker.takeApprovalStart(p.itemId);
+      const until = Math.min(receivedAt + this.timeoutMs, this.deadline);
+      // A withdrawal or completion can already be in the same input batch.
+      // Keep the RPC cancellable, without publishing a speculative pending id.
+      group.ids = new Set();
+      this.#rpc.set(id, group);
+      return Promise.resolve().then(() => {
+        if (!this.active || !this.#rpc.delete(id)) return;
+        const allow = this.#scope && group.approval.view.canApprove && this.#canAdd(group, items)
+          && matchesScope(this.#scope, message, currentStart?.());
+        if (Date.now() >= until) {
+          this.#record(group, "timeout");
+          this.stop("timeout");
+          return this.client.respond(id, group.approval.reply(false));
+        }
+        if (!allow) return this.#pend(group, items, until);
+        this.#scope = null;
+        group.until = until;
+        group.source = "policy:once";
+        return this.#write(group, { kind: group.kind, decidedBy: group.source }, group.approval.reply(true), true);
+      });
+    }
+    return this.#pend(group, items);
+  }
+
+  #pend(group, items, until) {
+    const id = group.requestId;
+    if (!this.#canAdd(group, items)) {
       this.#event("unsupported", { kind: group.kind });
       this.#record(group, "unsupported");
       return this.client.respond(id, group.approval?.reply(false) ?? { answers: {} });
     }
+    this.#add(group, items, until);
     if (group.entry) group.entry.questions = items.map(({ key, view }) => ({ id: key, ...view }));
     this.#rpc.set(id, group);
   }
@@ -209,7 +247,10 @@ export class TurnControl {
     const questions = item.questions;
     const supported = Array.isArray(questions) && questions.length <= MAX_PENDING
       && questions.every((q) => typeof q?.title === "string" && !q.isSecret);
-    if (supported && this.#add({ kind: "asyncQuestion", entry, resolutions: [] }, questions.map((q) => ({ view: questionView(q) })))) {
+    const group = { kind: "asyncQuestion", entry, resolutions: [] };
+    const items = supported ? questions.map((q) => ({ view: questionView(q) })) : [];
+    if (this.#canAdd(group, items)) {
+      this.#add(group, items);
       entry.questions = questions.map((q) => ({ title: q.title, options: questionView(q).options }));
       entry.resolution = "pending";
     } else {
@@ -222,6 +263,8 @@ export class TurnControl {
   finish(reason) {
     if (!this.active) return;
     this.active = false;
+    this.#scope = null;
+    this.#rpc.clear();
     this.#finishReason = reason;
     this.#lifetime.abort();
     for (const settle of this.#writing.values()) settle("cancelled");

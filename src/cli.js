@@ -14,6 +14,7 @@ import { parseArgs, parseTaskArgs } from "./args.js";
 import { VERSION, diagnose, fetchSessions, isDirectory, validateRequest } from "./bridge.js";
 import { cleanLostControl, sendControl } from "./control-socket.js";
 import { MAX_INPUT_BYTES, validText } from "./codex/interactive.js";
+import { createScope } from "./codex/scoped-approval.js";
 import { executeOwned } from "./owner.js";
 import { createReporter, describeEvent } from "./reporter.js";
 import { MODES } from "./codex/driver.js";
@@ -76,6 +77,7 @@ Options for run / start:
   --thought-level <level>  Reasoning effort of the model, one it takes (default: Codex's)
   --permission-policy P    allow | deny — what to answer when Codex asks for approval   (default: allow)
   --interactive            Wait for local input and approval instead of using --permission-policy
+  --approve-once COMMAND   One exact macOS stat probe of a workspace artifact (interactive build, user reviewer)
   --interaction-timeout S  Seconds per interactive request, greater than 0 up to 86400 (default: 300)
   --approvals-reviewer R   user | auto_review | guardian_subagent — who looks at approvals first
                            (default: not sent, so Codex's configured reviewer stays)
@@ -288,10 +290,11 @@ async function commandRun(argv, ctx) {
   // A request that cannot run is not a run, so it is checked before anything is recorded.
   // executeTask checks it again, which is what covers the worker of `start`.
   const request = validateRequest(buildRequest(parsed, text));
-  return runOwnedRequest(request, ctx, { quiet: parsed.quiet });
+  const scope = parsed.approveOnce === undefined ? undefined : createScope(parsed.cwd, parsed.approveOnce);
+  return runOwnedRequest(request, ctx, { quiet: parsed.quiet, scope });
 }
 
-async function runOwnedRequest(request, ctx, { quiet, storedRequest = request, privateTexts = [], continuation } = {}) {
+async function runOwnedRequest(request, ctx, { quiet, storedRequest = request, privateTexts = [], continuation, scope } = {}) {
   const store = storeFor(ctx.env);
   const run = store.create(storedRequest);
   if (continuation) store.writeContinuation(continuation.runId, { ...continuation.claim, state: "started", continuationRunId: run.runId });
@@ -308,7 +311,7 @@ async function runOwnedRequest(request, ctx, { quiet, storedRequest = request, p
 
   let result;
   try {
-    result = await executeOwned(request, store, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal, privateTexts });
+    result = await executeOwned(request, store, { env: ctx.env, onEvent: reporter.onEvent, signal: controller.signal, privateTexts, scope });
   } finally {
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);
@@ -332,19 +335,26 @@ async function commandStart(argv, ctx) {
   const text = await resolveTaskText(parsed, ctx.stdin);
   if (!String(text ?? "").trim()) throw new BridgeError(NO_TASK, { kind: "usage" });
   const request = validateRequest(buildRequest(parsed, text)); // as in `run`: answered here, before a record and a process exist
+  const scope = parsed.approveOnce === undefined ? undefined : createScope(parsed.cwd, parsed.approveOnce);
   const store = storeFor(ctx.env);
   const run = store.create(request);
   const logFd = openSync(store.path(run.runId, "worker.log"), "a", 0o600);
   const child = spawn(process.execPath, [WORKER, run.runId], {
     cwd: request.cwd,
-    detached: true, // survives the caller's shell; the run directory is the only link
-    stdio: ["ignore", logFd, logFd],
+    detached: true, // survives the caller's shell
+    stdio: scope ? ["ignore", logFd, logFd, "ipc"] : ["ignore", logFd, logFd],
     env: { ...ctx.env, CODEX_BRIDGE_HOME: resolve(store.home) },
   });
   const spawned = await new Promise((settle) => {
-    child.once("spawn", () => settle(true));
+    child.once("spawn", () => {
+      // The workspace can change while a detached worker starts. Never load
+      // an authorization or its associated task from a mutable run record.
+      if (!scope) return settle(true);
+      child.send({ runId: run.runId, request, scope }, (error) => settle(error ?? true));
+    });
     child.once("error", (error) => settle(error));
   });
+  child.channel?.unref();
   child.unref();
   if (spawned !== true) {
     const document = errorDocument(spawned, { kind: "environment", runId: run.runId });
@@ -434,11 +444,11 @@ async function commandWatch(argv, ctx) {
   } catch {
     throw new BridgeError("Invalid arguments for watch.", { kind: "usage" });
   }
-  const { options, positionals, seen } = parsed;
+  const { options, positionals, duplicate } = parsed;
   const [runId] = positionals;
   const seconds = options.timeout ?? "30";
   if (!options.json || positionals.length !== 1 || !isRunId(runId)
-      || argv.filter((arg) => arg.startsWith("--")).length !== seen.size
+      || duplicate
       || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(seconds) || Number(seconds) > 300) {
     throw new BridgeError("Watch requires one run id, --json and an optional timeout of 0 to 300 seconds.", { kind: "usage" });
   }
