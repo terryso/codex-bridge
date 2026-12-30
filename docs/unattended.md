@@ -1,6 +1,6 @@
 # 无人值守时的行为
 
-[README](../README.md) 只列了无人值守时的默认值。这一页写每个默认值的依据和实测，再写 Codex 自己的审查者、plan 模式、续接时的设置、模型与档位、账号与凭据，以及留给用户 Codex 配置的东西。
+[English](unattended.en.md)
 
 默认情况下没有人值守。桌面 app 会弹窗的地方，桥接按下表应答，并把决定记进结果。只有显式传入 `--interactive` 的命令行任务才等待本机调用方。
 
@@ -44,7 +44,7 @@
 
 ### 给一项测试产物检查预先授权
 
-按桥接源码和假 app-server 测试，尚未在真实 Codex 上验证命中。仅适用于 macOS 新任务。操作者须事先确认工作目录和具体产物属于这次任务。已有 `F1.png` 时，可授权检查一次文件大小。
+按桥接源码和假 app-server 测试，尚未在真实 Codex 上验证命中。仅适用于 macOS 新任务。须传 `--interactive --mode build --approvals-reviewer user` 和绝对规范 `--cwd`，省略 `--session`，每个选项只传一次。操作者须事先确认工作目录和具体产物属于这次任务。已有 `F1.png` 时，可授权检查一次文件大小。
 
 ```bash
 codex-bridge start "检查 F1.png 的大小" --interactive --mode build --approvals-reviewer user \
@@ -55,7 +55,7 @@ codex-bridge start "检查 F1.png 的大小" --interactive --mode build --approv
 
 桥接在启动时记录目录和产物的文件身份，审批前再次核对。只有同一活动轮次中新条目的首次本机普通命令审批可能命中。原始命令、工作目录、条目、参数和单次批准选项都要匹配。线程必须确认用户审查、`untrusted` 及无网络的标准工作区沙箱。脚本、shell 包装、提权理由、额外权限或无法确认的字段均不自动批准。见 [协议记录](protocol.md#4-反向请求)，真实 Codex 0.177.1 观察到的 `/bin/zsh -lc` 规则建议不会命中。
 
-未命中时沿用交互处理。命中只向原 RPC 回一次 `accept`，发送前消耗授权，发送失败也不会重试。不会授予会话权限、安装规则或传给续接。后台任务通过父子进程的专用通道接收这次任务和授权，修改运行记录无法添加授权。相同系统用户和本机 app-server 仍须可信。审批和执行之间路径可能变化，因此只允许上述查看元数据的命令。不能用它授权运行项目代码、启动模拟器、读出图片、签名或部署。
+未命中时沿用交互处理。命中只向原 RPC 回一次 `accept`，发送前消耗授权，发送失败也不会重试。不会授予会话权限、安装规则或传给续接。后台任务通过父子进程的专用通道接收这次任务和授权，修改运行记录无法添加授权。相同系统用户和本机 app-server 仍须可信。审批和执行之间路径可能变化，因此只允许上述查看元数据的命令。不能用它授权运行测试或项目代码、启动模拟器、读出图片、签名或部署。
 
 ## 模式在 Codex 里是什么
 
@@ -120,7 +120,7 @@ Codex 把没有命中规则的命令按策略处理（按源码，未实测）�
 拒绝不改变这一轮的结果。实测（0.177.1）：桥接拒绝之后，条目以 `declined` 结束，这一轮 `completed`，退出码是 0，`ok` 是 `true`。所以每个决定都记在两个地方：
 
 - `permissions[]`，每个请求一条，带 `decision` 和 `decidedBy`。
-- `warnings`，每类决定一条汇总：被策略拒绝的，`onPermission` 拒绝的，被策略批准的，Codex 自己的审查者决定的。被拒绝的那一条写明任务可能没完成，要读 `response`。
+- `warnings`，每类决定一条汇总：被策略拒绝的，`onPermission` 拒绝的，被策略批准的，单次产物检查的授权或送达未知，Codex 自己的审查者决定的。被拒绝的那一条写明任务可能没完成，要读 `response`。
 
 一条汇总最多列出 8 次调用，命令截到 120 个字符；`permissions[]` 里每个命令都是完整的（`src/codex/host.js` 的 `LISTED_CALLS` 和 `PREVIEW_CHARS`）。
 
@@ -154,7 +154,7 @@ Codex 有一个配置键 `approvals_reviewer`，默认是 `user`。它是 `auto_
 
 第三条是桥接给的那一句。审查者那一句给人看的警告（`guardianWarning`）是 Codex 发来的，不是这一条。
 
-想让每一个请求都由桥接决定并记录，传 `--approvals-reviewer user`。实测（0.177.1）：配置是 `auto_review` 时，带 `"user"` 的请求得到的应答是 `user`（`e1-reviewer-user.ndjson`）。`auto_review` 的旧名 `guardian_subagent` 也接受，结果按线程报告的原词写。
+想让本会交给自动审查者的请求改由用户审查，传 `--approvals-reviewer user`。规则、钩子和沙箱仍可能在请求发出前决定。实测（0.177.1）：配置是 `auto_review` 时，带 `"user"` 的请求得到的应答是 `user`（`e1-reviewer-user.ndjson`）。`auto_review` 的旧名 `guardian_subagent` 也接受，结果按线程报告的原词写。
 
 审查者做的决定，桥接从 `item/autoApprovalReview/completed` 通知里读，记进 `permissions[]`，`decidedBy` 是 `codex:auto_review`（假 app-server）。审查通过是 `allow`，审查拒绝和审查中止都是 `deny`。中止算拒绝这一条读自 0.171.0 的源码，未实测。审查者给的那句给人看的警告（`guardianWarning`）进 `warnings`。
 
@@ -292,7 +292,7 @@ codex-bridge run "按你的计划实施" --cwd ~/code/my-repo --session <id> --m
 | `amazonBedrock`、`gcp`，或别的词 | 照原词 | 按源码，未实测 |
 | 没有登录，或者这一轮没有发出模型请求 | `[]` | |
 
-桥接不读额度。`account/rateLimits/updated` 通知它不处理，也没有排队的逻辑。额度用完时任务以 Codex 自己的错误失败：`UsageLimitReached` 对应 `usageLimitExceeded`，这类错误服务端不重试（按源码，未实测）。退出码是 1，`error.message` 是 Codex 的原话。
+真实任务会消耗模型额度。Codex 0.171.0 的一轮简单任务（创建和运行一个文件）实测用了 67,630 token。桥接不读额度。`account/rateLimits/updated` 通知它不处理，也没有排队的逻辑。额度用完时任务以 Codex 自己的错误失败：`UsageLimitReached` 对应 `usageLimitExceeded`，这类错误服务端不重试（按源码，未实测）。退出码是 1，`error.message` 是 Codex 的原话。
 
 当前 model provider 不需要 OpenAI 账号时，`account/read` 报 `requiresOpenaiAuth: false`（按源码，未实测：这个标志取自 model provider 的设置，protocol.md §7）。它是 `false` 时没有登录也不是问题，`doctor` 只在它为 `true` 而没有账号时才报"没有登录"。
 
@@ -322,3 +322,4 @@ codex-bridge run "按你的计划实施" --cwd ~/code/my-repo --session <id> --m
 - 一轮起了子代理时，是否等到子代理结束才 `turn/completed`。桥接只等这一轮。
 - `thread/resume` 给的审查者和模型是否写回线程。审批策略和沙箱写回，实测（protocol.md §9）；只带其中一项续接时另一项是什么，也没有量。
 - 桌面 app 是否列出别的进程起的线程。两个 app-server 进程同时写同一个 `~/.codex` 是否安全。
+- 有界 watch 快照、限定为 stat 的单次审批和终态审批等待统计以桥接源码和假服务测试为据，未实测真实协议命中率或时长。

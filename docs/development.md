@@ -1,5 +1,7 @@
 # 开发
 
+[English](development.en.md)
+
 ## 测试
 
 ```bash
@@ -24,7 +26,7 @@ node --test test/unit/driver.test.js  # 只跑一个文件
 | `store.test.js` | `src/runs.js` 和 `src/reporter.js` | 临时目录 |
 | `core.test.js` | `src/args.js` 和 `src/result.js` | 纯函数 |
 | `guard.test.js` | `insistOnFake`：哪些环境被拒绝，被接受的环境选中的确实是假 app-server | 临时目录，真实的 `locateCodex`，不启动 app-server |
-| `readme.test.js` | 两份 README 说的与代码是否一致，两份 README 说的与彼此是否一致，文档里的 JSON 示例与程序现在打印的是否一致 | 读文档，并且对假 app-server 跑任务 |
+| `readme.test.js` | 两份 README 的入口、中英文参考页的契约及文档 JSON 示例是否与程序一致 | 读文档，并且对假 app-server 跑任务 |
 
 跑单元测试要带上目录，`npm test` 已经带了。不带目录的 `node --test` 按默认模式把 `test/fixtures/fake-codex.mjs` 也当成测试文件执行，而假 app-server 是一个等 stdin 的服务，于是整个运行不结束。2026-12-12 在仓库的一份副本上实测过（Node 26.12.1）：六秒之后它停在 `test/fixtures/fake-codex.mjs` 上。
 
@@ -131,6 +133,8 @@ insistOnFake(env); // the environment the bridge will read
 
 ## 一次任务的流程
 
+Codex 桌面 app 启动 `codex app-server`，用 app-server 协议（JSON-RPC 2.0，stdio）和它说话。app-server 在运行中会反过来请求 host，例如请求批准一条命令、向用户提问。codex-bridge 做的是 host 这一半。它启动同一个二进制，所以跑的是真正的 Codex，用的是你本机 `~/.codex` 里的配置和登录态。
+
 ```
 codex-bridge run / start
   │  检查请求                                       src/args.js  src/bridge.js
@@ -212,23 +216,39 @@ diff -r <旧版本的目录> <新版本的目录>
 | `test/unit/` | 单元测试 |
 | `test/e2e/` | 端到端测试 |
 | `docs/protocol.md` | 协议笔记：握手，线程与一轮，事件与条目，反向请求，审批与沙箱，plan 模式，登录，用量，留盘，错误，没有确认的地方，实测记录 |
-| `docs/` 下其余文件 | 结果文档，无人值守时的行为，故障排查与已知限制，本页 |
+| `docs/` 下其余文件 | 中英文 CLI、工作流、结果、审批策略、故障排查和开发文档 |
 
 ## 约定
 
-- stdout 只输出一个 JSON 文档，进度一律走 stderr。这是给调用方的契约。
+- 任务和状态命令的 stdout 只输出一个 JSON 文档，进度走 stderr。帮助、版本和纯文本日志是例外。这是给调用方的契约。
 - 协议是双向的。app-server 会反过来请求 host。新的反向请求要在 `src/codex/host.js` 里显式处理，或者在结果里如实列进 `hostRequestsNotServed`。
-- 不替用户做信任决定。凡是桌面 app 会弹窗让用户确认的事，无人值守时要么有文档里写明的保守默认值，要么需要显式参数。
+- 在[审批策略](unattended.md)中写明会代调用方处理哪些请求。无人值守的默认 `allow` 会批准发给桥接的请求。
 - 不改 Codex 本身，不写 Codex 的私有数据（`~/.codex/` 下的状态库和会话文件）。会话只通过 app-server 协议读。
 - 桥接不读 `~/.codex/auth.json`，不向 Codex 传递任何凭据。登录态由 app-server 自己加载。密钥、邮箱、账号 id 不能出现在结果文档、事件、日志、`error` 和 `--record-wire` 的报文里。诊断输出只写字段名和形状。`account/read` 只在两个标志都为 `false` 时调用。新增会经过账号信息的路径时，补一条"账号标识不出现在任何记录里"的单元测试。
 - 文档里的每条行为陈述都要有依据：实测过（写明版本），或者标明"按源码，未实测"。实测和源码不一致时以实测为准。文档里不写某台机器的路径。
-- `README.md` 和 `README.en.md` 改一份就改另一份。结果文档（`src/result.js` 的 `RESULT_SCHEMA`）是公开契约，改字段要同步改两份 README 的字段表。`test/unit/readme.test.js` 核对两份的结构、数字、字段表、选项、命令、退出码和链接。
+- `README.md` 和 `README.en.md` 改一份就改另一份。结果文档（`src/result.js` 的 `RESULT_SCHEMA`）是公开契约，改字段要同步改 [result.md](result.md) 和 [result.en.md](result.en.md) 的字段表。`test/unit/readme.test.js` 核对两份的结构、数字、字段表、选项、命令、退出码和链接。
 - 代码注释解释"为什么"，尤其是那些反直觉的地方，它们通常对应一次实测。
-- 许可证是 Apache-2.0。本项目不是 OpenAI 官方项目。从 zcode-bridge 移植的文件记在 `NOTICE` 里。
+- 许可证是 Apache-2.0。本项目为非官方项目。运行记录和 CLI 从 [zcode-bridge](https://github.com/terryso/zcode-bridge) 移植。两边的命令、退出码和结果字段相同，Codex 协议没有对应项的情况除外。见 [NOTICE](../NOTICE)。
 
 ## 作为 Node 库使用
 
-示例在 [README](../README.md) 的"作为 Node 库使用"一节。
+包没有发布到 npm。要在别的项目里用这个名字，从检出安装：在那个项目里运行 `npm install <检出目录>`，它把 `codex-bridge` 写成 `file:` 依赖，并在 `node_modules` 里链到这份检出。2026-12-12 实测：之后 `import { runTask } from "codex-bridge"` 可用，`node_modules/.bin/codex-bridge` 也能用，检出目录里没有写入任何文件。
+
+```js
+import { runTask } from "codex-bridge";
+
+const result = await runTask({
+  text: "修复 src/utils/date.ts 的时区 bug 并跑相关测试",
+  cwd: "/path/to/my-repo",
+  mode: "build",
+  timeoutMs: 20 * 60_000,
+  // 把审批请求转给真人（可选）。返回 "allow" / "deny"。
+  onPermission: async ({ toolName, command }) => askTheUser(`${toolName}: ${command}`),
+});
+console.log(result.response);
+```
+
+`--interactive` 和 `--interaction-timeout` 供命令行使用。库通过 `onPermission` 和 `onUserInput` 处理审批和提问。
 
 `runTask(object, options)` 返回一个 Promise，解析出的对象与命令行打印的结果文档相同，多一个 `transcript`，没有 `files`。没有给 `runId` 时结果里的 `runId` 是 `null`，库不写运行记录。
 

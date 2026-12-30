@@ -1,12 +1,7 @@
-// README.md (Chinese) and README.en.md (English) must say the same things, and both must say what the
-// program does. These tests read both pages the way a reader does: by structure, by the numbers in the
-// prose, and by the tables that are a contract (result fields, modes, options, commands, exit codes). They
-// also run the program against the fake app-server and compare every JSON sample of the documentation with
-// a document the code prints now. No test starts Codex.
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -15,8 +10,8 @@ import { HELP, main } from "../../src/cli.js";
 import { executeTask } from "../../src/bridge.js";
 import { MODES } from "../../src/codex/driver.js";
 import { codexCandidates } from "../../src/codex/locate.js";
-import { EXIT } from "../../src/result.js";
-import { isProcessAlive, RunStore } from "../../src/runs.js";
+import { EXIT, RESULT_SCHEMA } from "../../src/result.js";
+import { isProcessAlive } from "../../src/runs.js";
 import { insistOnFake } from "../fixtures/insist-on-fake.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -108,45 +103,45 @@ function numbers(text) {
   return counts;
 }
 
-const pageZh = parse(zh);
-const pageEn = parse(en);
-/** The section of a page that runs from one heading to the next of the same level, in the language of the page. */
+const cli = [read("docs/cli.md"), read("docs/cli.en.md")];
+const resultPages = [read("docs/result.md"), read("docs/result.en.md")];
+const policyPages = [read("docs/unattended.md"), read("docs/unattended.en.md")];
 function section(text, language, [first, last]) {
   const from = text.indexOf(`## ${language === "zh" ? first.zh : first.en}\n`);
-  const to = text.indexOf(`## ${language === "zh" ? last.zh : last.en}\n`);
+  const to = last ? text.indexOf(`## ${language === "zh" ? last.zh : last.en}\n`) : text.length;
   assert.ok(from !== -1 && to > from, `the section ${first.en} was not found`);
   return text.slice(from, to);
 }
 
-test("README.md and README.en.md have the same structure", () => {
-  assert.deepEqual(
-    pageEn.headings.map((heading) => heading.level),
-    pageZh.headings.map((heading) => heading.level),
-    "the headings do not line up",
-  );
-  assert.deepEqual(
-    pageEn.tables.map(rowsOf).map((rows) => rows.length),
-    pageZh.tables.map(rowsOf).map((rows) => rows.length),
-    "the tables do not have the same number of rows",
-  );
-  assert.deepEqual(
-    pageEn.codeBlocks.map((block) => [block.lang, block.body.length]),
-    pageZh.codeBlocks.map((block) => [block.lang, block.body.length]),
-    "the code blocks do not line up",
-  );
-  // The samples hold no prose, so they are the same in both pages.
-  pageZh.codeBlocks.forEach((block, index) => {
-    if (block.lang === "json") assert.deepEqual(pageEn.codeBlocks[index].body, block.body, `code block ${index + 1} differs`);
-  });
+test("bilingual quickstarts and CLI workflows follow the same structure and state the same numbers", () => {
+  for (const [name, [chinese, english]] of [
+    ["README", [zh, en]],
+    ["CLI", cli],
+    ["workflows", [read("docs/workflows.md"), read("docs/workflows.en.md")]],
+  ]) {
+    const pageZh = parse(chinese);
+    const pageEn = parse(english);
+    assert.deepEqual(pageEn.headings.map(({ level }) => level), pageZh.headings.map(({ level }) => level), name);
+    assert.deepEqual(pageEn.tables.map(rowsOf).map(({ length }) => length), pageZh.tables.map(rowsOf).map(({ length }) => length), name);
+    assert.deepEqual(pageEn.codeBlocks.map(({ lang, body }) => [lang, body.length]), pageZh.codeBlocks.map(({ lang, body }) => [lang, body.length]), name);
+    const countsZh = numbers(chinese);
+    const countsEn = numbers(english);
+    const different = [...new Set([...countsZh.keys(), ...countsEn.keys()])]
+      .filter((number) => countsZh.get(number) !== countsEn.get(number));
+    assert.deepEqual(different, [], `${name}: a number appears a different number of times`);
+  }
 });
 
-test("README.md and README.en.md state the same numbers", () => {
-  const names = new Set([...numbers(zh).keys(), ...numbers(en).keys()]);
-  const different = [...names].filter((name) => numbers(zh).get(name) !== numbers(en).get(name));
-  assert.deepEqual(different, [], "a number appears a different number of times");
+test("bilingual reference pages show the same JSON samples, in the same order", () => {
+  for (const [chinese, english] of [
+    resultPages,
+    policyPages,
+    [read("docs/troubleshooting.md"), read("docs/troubleshooting.en.md")],
+  ]) {
+    const samples = (page) => parse(page).codeBlocks.filter(({ lang }) => lang === "json").map(({ body }) => body);
+    assert.deepEqual(samples(english), samples(chinese));
+  }
 });
-
-// ---- the samples against the program ------------------------------------------------------------------
 
 /**
  * A home and a working directory of their own, in which the fake is the only Codex there is. The machine
@@ -197,6 +192,7 @@ const run = (box, request = {}, options = {}) =>
 async function command(box, args, { codex = true } = {}) {
   const env = { ...box.env };
   const realHome = process.env.HOME;
+  if (codex) insistOnFake(env, { realHome: REAL_HOME });
   if (!codex) {
     delete env.CODEX_BRIDGE_CODEX;
     process.env.HOME = box.home;
@@ -264,16 +260,59 @@ function firstDifference(shown, fresh, path = "$", { whole = false, shallow = tr
   return typeof shown === typeof fresh ? null : path;
 }
 
-test("every JSON sample of the documentation shows what the program prints now", { timeout: 60_000 }, async (t) => {
-  const samples = jsonOf(read("docs/result.md"));
+test("the README doctor and first read-only task work through the launcher with the fake", (t) => {
+  const box = sandbox(t);
+  const env = { ...box.env, CODEX_BRIDGE_NODE: process.execPath };
+  mkdirSync(join(box.cwd, "bin"));
+  symlinkSync(resolve(ROOT, "bin/codex-bridge"), join(box.cwd, "bin/codex-bridge"));
+  for (const [name, text] of [["README.md", zh], ["README.en.md", en]]) {
+    const lines = text.trimEnd().split("\n");
+    assert.ok(lines.length >= 75 && lines.length <= 95, name);
+    const doctorLine = lines.indexOf("./bin/codex-bridge doctor");
+    const runLine = lines.findIndex((line) => line.startsWith("./bin/codex-bridge run "));
+    assert.ok(doctorLine >= 14 && doctorLine <= 16, name);
+    assert.ok(runLine > doctorLine && runLine <= 22, name);
+    const approval = lines.slice(0, runLine).find((line) => line.includes("`--interactive`") &&
+      (line.includes("automatically approves") || line.includes("自动批准")));
+    assert.ok(approval, `${name}: explain the approval default before the first task`);
+    const task = /^\.\/bin\/codex-bridge run "([^"\n]+)" \\$/.exec(lines[runLine]);
+    assert.ok(task, `${name}: document a single quoted prompt followed by the task options`);
+    const options = lines[runLine + 1].trim();
+    assert.equal(options, "--cwd . --mode plan --permission-policy deny --approvals-reviewer user", name);
+    assert.equal(lines[runLine + 2], "```", name);
+    writeFileSync(join(box.cwd, "README.md"), text);
+    const launch = (args) => {
+      insistOnFake(env, { realHome: REAL_HOME });
+      const subprocess = spawnSync("./bin/codex-bridge", args, { cwd: box.cwd, env, encoding: "utf8", timeout: 10_000 });
+      assert.ifError(subprocess.error);
+      assert.equal(subprocess.status, 0, subprocess.stderr);
+      return JSON.parse(subprocess.stdout);
+    };
+    const doctor = launch(["doctor"]);
+    assert.equal(doctor.ok, true);
+    assert.equal(doctor.environment.source, "env");
+    assert.equal(doctor.environment.version, "0.0.0-fake");
+    const completed = launch(["run", task[1], ...options.split(" ")]);
+    assert.equal(completed.schema, RESULT_SCHEMA);
+    assert.equal(completed.state, "completed");
+    assert.equal(completed.ok, true);
+    assert.equal(completed.effectiveMode, "plan");
+    assert.equal(completed.sandbox.type, "readOnly");
+    assert.equal(completed.approvalsReviewer, "user");
+    assert.equal(completed.agent.version, "0.0.0-fake");
+    assert.match(completed.response, /Add `greet\(name\)` and tests/);
+    assert.deepEqual(completed.fileChanges, []);
+  }
+});
+
+test("result reference samples show what the program prints now", { timeout: 60_000 }, async (t) => {
+  const samples = jsonOf(resultPages[0]);
   // The complete document first, then the excerpts, in the order of the page.
   const producers = [
     // `show <runId>`: the result with `files`, which the command line adds.
     async (box) => {
-      const store = new RunStore({ home: box.env.CODEX_BRIDGE_HOME });
-      const { runId } = store.create({ text: "scenario:file hello.py", cwd: box.cwd });
-      const result = await run(box, { runId });
-      return { ...result, files: store.files(runId) };
+      box.printed = (await command(box, ["run", "scenario:file hello.py", "--cwd", box.cwd])).document;
+      return (await command(box, ["show", box.printed.runId])).document;
     },
     (box) => run(box, { text: "scenario:file-change-approval", permissionPolicy: "deny" }),
     (box) => run(box, { text: "scenario:async-question 5" }),
@@ -309,14 +348,14 @@ test("every JSON sample of the documentation shows what the program prints now",
       }
       assert.fail("the worker of `start` was never seen running");
     },
+    (box) => box.printed,
   ];
   assert.equal(samples.length, producers.length, "a JSON sample of docs/result.md has no producer here, or one has too many");
   const box = sandbox(t);
   for (const [index, produce] of producers.entries()) {
     const fresh = await produce(box);
-    // An excerpt names the fields it shows; the rest of the document is left to it.
-    const document = index === 0 ? fresh : Object.fromEntries(Object.keys(samples[index]).map((key) => [key, fresh[key]]));
-    const wrong = firstDifference(samples[index], document, "$", { whole: index === 0 });
+    const whole = index === 0 || index === samples.length - 1;
+    const wrong = firstDifference(samples[index], fresh, "$", { whole });
     assert.equal(wrong, null, `JSON block ${index + 1} of docs/result.md no longer shows what the program prints: ${wrong}`);
   }
   // The worker of `start` is not left behind.
@@ -325,7 +364,7 @@ test("every JSON sample of the documentation shows what the program prints now",
 });
 
 test("the JSON samples of docs/unattended.md show what the program prints now", { timeout: 60_000 }, async (t) => {
-  const samples = jsonOf(read("docs/unattended.md"));
+  const samples = jsonOf(policyPages[0]);
   const box = sandbox(t);
   // In the order of the page: the reviewer's one warning, a plan thread continued without a mode, and
   // any thread continued without a mode.
@@ -349,27 +388,29 @@ test("the JSON samples of docs/unattended.md show what the program prints now", 
   }
 });
 
-test("every field of a real result is in both field tables, and no other field is", () => {
-  const complete = jsonOf(read("docs/result.md"))[0];
-  const fields = Object.keys(complete);
-  // What `run` and `wait` print: the same document without the transcript.
-  const printed = fields.filter((field) => field !== "transcript");
-  assert.deepEqual(Object.keys(jsonOf(zh)[0]), printed, "the README sample is not what `run` prints");
-  assert.deepEqual(jsonOf(zh)[0], Object.fromEntries(printed.map((field) => [field, complete[field]])), "the README sample differs from the complete one");
-  for (const [language, page] of [["zh", pageZh], ["en", pageEn]]) {
-    // `toolCalls[]` is the page's way of writing the field `toolCalls`.
-    const names = rowsOf(tableWithHeader(page, language === "zh" ? ["字段"] : ["Field"])).flatMap((row) => backticked(cells(row)[0]).map((name) => name.replace(/\[\]$/, "")));
-    assert.deepEqual(names, printed, `${language}: the field table does not list the fields of the result, in their order`);
+test("both result references document the printed and stored fields in wire order", () => {
+  for (const [index, language] of ["zh", "en"].entries()) {
+    const text = resultPages[index];
+    const [complete, ...excerpts] = jsonOf(text);
+    const fields = Object.keys(complete);
+    const printed = fields.filter((field) => field !== "transcript");
+    assert.equal(complete.schema, "codex-bridge/run-result/1");
+    assert.deepEqual(Object.keys(excerpts.at(-1)), printed, language);
+    assert.deepEqual(excerpts.at(-1), Object.fromEntries(printed.map((field) => [field, complete[field]])), language);
+    const heading = language === "zh" ? "字段" : "Field";
+    const page = parse(text);
+    const detailed = rowsOf(tableWithHeader(page, [heading])).map((row) => backticked(cells(row)[0])[0]);
+    assert.deepEqual(detailed, fields, language);
+    const summary = section(text, language, [{ zh: "结果文档", en: "The result document" }]);
+    const names = rowsOf(tableWithHeader(parse(summary), [heading])).flatMap((row) =>
+      backticked(cells(row)[0]).map((name) => name.replace(/\[\]$/, "")));
+    assert.deepEqual(names, printed, language);
+    const optional = rowsOf(tableWithHeader(page, ["可选字段", "Optional field"])).map((row) => backticked(cells(row)[0])[0]);
+    assert.deepEqual(optional, ["deferredQuestions", "taskState", "continuationOf"], language);
   }
-  // The page that documents the fields one by one lists them all, in the order of the document.
-  const detailed = rowsOf(tableWithHeader(parse(read("docs/result.md")), ["字段"])).map((row) => backticked(cells(row)[0])[0]);
-  assert.deepEqual(detailed, fields, "docs/result.md does not document every field of the result, in order");
-  assert.equal(complete.schema, "codex-bridge/run-result/1");
 });
 
-// ---- the command line against the program ---------------------------------------------------------------
-
-test("every command, option, exit code and environment variable of the program is in both READMEs, and the READMEs name no other", () => {
+test("every command, option, exit code and environment variable of the program is in both CLI references, and they name no other", () => {
   const option = /"(--[a-z-]+)":/g;
   const options = new Set([...read("src/args.js").matchAll(option), ...read("src/cli.js").matchAll(option)].map((match) => match[1]));
   const commands = [...read("src/cli.js").split("const COMMANDS = {")[1].split("};")[0].matchAll(/^\s+([a-z]+): command/gm)].map((match) => match[1]);
@@ -384,7 +425,9 @@ test("every command, option, exit code and environment variable of the program i
   assert.ok(variables.has("CODEX_BRIDGE_CODEX") && variables.has("CODEX_BRIDGE_HOME") && variables.has("CODEX_APP") && variables.has("CODEX_HOME"), "the sources were read wrong");
   assert.deepEqual([...inHelp].sort(), [...commands].sort(), "the help and the commands of the program differ");
 
-  for (const [language, page, text] of [["zh", pageZh, zh], ["en", pageEn, en]]) {
+  for (const [index, language] of ["zh", "en"].entries()) {
+    const text = cli[index];
+    const page = parse(text);
     const commandsAndOptions = section(text, language, [{ zh: "命令", en: "Commands" }, { zh: "退出码", en: "Exit codes" }]);
     // Every option the parser takes is documented, between the command table and the exit codes.
     for (const name of options) assert.match(commandsAndOptions, new RegExp(`${name}(?![a-z-])`), `${language}: ${name} is not in the command section`);
@@ -401,17 +444,18 @@ test("every command, option, exit code and environment variable of the program i
     assert.deepEqual(exitRows.map((row) => cells(row)[0]), codes.map((code) => `\`${code}\``), `${language}: the exit code table is not the program's`);
     // The launcher's own exit code, when it finds no Node.js (bin/codex-bridge).
     assert.match(read("bin/codex-bridge"), /exit 127/);
-    assert.ok(section(text, language, [{ zh: "退出码", en: "Exit codes" }, { zh: "结果文档", en: "The result document" }]).includes("`127`"), `${language}: exit code 127 is not documented`);
+    assert.ok(section(text, language, [{ zh: "退出码", en: "Exit codes" }, { zh: "配置", en: "Configuration" }]).includes("`127`"), `${language}: exit code 127 is not documented`);
 
-    const configuration = section(text, language, [{ zh: "配置", en: "Configuration" }, { zh: "已知限制", en: "Known limits" }]);
+    const configuration = section(text, language, [{ zh: "配置", en: "Configuration" }]);
     for (const name of variables) assert.ok(configuration.includes(`\`${name}\``), `${language}: ${name} is not in the configuration section`);
   }
 });
 
-test("the modes are the code's, in the code's order, in both READMEs", () => {
+test("the modes are the code's, in the code's order, in both policy and CLI references", () => {
   const names = Object.keys(MODES);
   assert.ok(HELP.includes(names.join(" | ")), "the help does not list the modes in the order of the table that decides what each becomes");
-  for (const [language, page] of [["zh", pageZh], ["en", pageEn]]) {
+  for (const [index, language] of ["zh", "en"].entries()) {
+    const page = parse(policyPages[index]);
     const rows = rowsOf(tableWithHeader(page, ["`--mode`"]));
     assert.deepEqual(rows.map((row) => backticked(cells(row)[0])[0]), names, `${language}: the mode table is not in the order of the code`);
     rows.forEach((row, index) => {
@@ -420,37 +464,52 @@ test("the modes are the code's, in the code's order, in both READMEs", () => {
       assert.ok(sandbox.includes(`\`${MODES[names[index]].sandbox}\``), `${language}: ${names[index]} is not shown with the sandbox it becomes`);
     });
     // The option that takes a mode names them in the same order.
-    const optionRow = rowsOf(tableWithHeader(page, language === "zh" ? ["选项"] : ["Option"])).find((row) => cells(row)[0] === "`--mode <mode>`");
+    const optionRow = rowsOf(tableWithHeader(parse(cli[index]), language === "zh" ? ["选项"] : ["Option"])).find((row) => cells(row)[0] === "`--mode <mode>`");
     assert.ok(optionRow, `${language}: --mode has no row`);
     assert.deepEqual(backticked(cells(optionRow)[1]).filter((name) => names.includes(name)), names, `${language}: the --mode row does not name the modes in the order of the code`);
   }
 });
 
-test("every export of the library is named in docs/development.md, and the page names no other", async () => {
+test("both developer pages list the library exports and the required guard", async () => {
   const exported = Object.keys(await import("../../src/index.js")).filter((name) => name !== "runTask");
-  const page = read("docs/development.md");
-  const from = page.indexOf("入口还导出了");
-  assert.ok(from !== -1, "docs/development.md does not say what the entry point exports");
-  const paragraph = page.slice(from).split("\n\n")[0];
-  const named = backticked(paragraph).filter((name) => !name.includes("/"));
-  assert.deepEqual([...named].sort(), [...exported].sort(), "the list of exports in docs/development.md is not the entry point's");
-});
-
-test("the page for developers names the guard that AGENTS.md tells every script to call first", async () => {
   const guard = await import("../fixtures/insist-on-fake.mjs");
-  assert.equal(typeof guard.insistOnFake, "function", "the guard is not where the page says it is");
-  const page = read("docs/development.md");
-  assert.ok(page.includes("`test/fixtures/insist-on-fake.mjs`") && page.includes("`insistOnFake(env)`"), "docs/development.md does not say how a script that starts the bridge guards itself");
+  assert.equal(typeof guard.insistOnFake, "function");
+  for (const [file, start] of [
+    ["docs/development.md", "入口还导出了"],
+    ["docs/development.en.md", "The entry point also exports"],
+  ]) {
+    const page = read(file);
+    const from = page.indexOf(start);
+    assert.ok(from !== -1, file);
+    const named = backticked(page.slice(from).split("\n\n")[0]).filter((name) => !name.includes("/"));
+    assert.deepEqual([...named].sort(), [...exported].sort(), file);
+    assert.ok(page.includes("`test/fixtures/insist-on-fake.mjs`") && page.includes("`insistOnFake(env)`"), file);
+  }
 });
 
-// ---- the pages -----------------------------------------------------------------------------------------
+function anchors(text) {
+  const page = parse(text);
+  const ids = new Set();
+  for (const { text: heading } of page.headings) {
+    const slug = heading.trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}_ -]/gu, "").replace(/ /g, "-");
+    let id = slug;
+    for (let n = 1; ids.has(id); n++) id = `${slug}-${n}`;
+    ids.add(id);
+  }
+  for (const [, id] of page.prose.matchAll(/<a (?:name|id)="([^"]+)"><\/a>/g)) ids.add(id);
+  return ids;
+}
 
-test("every relative link of the documentation points at a file of the repository", () => {
+test("relative links lead to repository files and existing Markdown anchors", () => {
   for (const page of ["README.md", "README.en.md", "AGENTS.md", ...DOCS, "skills/codex-bridge/SKILL.md"]) {
-    for (const [, target] of read(page).matchAll(/\]\(([^)\s]+)\)/g)) {
-      if (/^(https?:|mailto:|#)/.test(target)) continue;
-      const file = target.split("#")[0];
-      assert.ok(existsSync(resolve(ROOT, dirname(page), file)), `${page}: the link to ${target} leads nowhere`);
+    for (const [, target] of parse(read(page)).prose.matchAll(/\]\(([^)\s]+)\)/g)) {
+      if (/^(https?:|mailto:)/.test(target)) continue;
+      const [file, fragment] = target.split("#");
+      const path = file ? resolve(ROOT, dirname(page), decodeURIComponent(file)) : resolve(ROOT, page);
+      assert.ok(existsSync(path), `${page}: the link to ${target} leads nowhere`);
+      if (fragment && path.endsWith(".md")) {
+        assert.ok(anchors(read(path)).has(decodeURIComponent(fragment)), `${page}: the anchor in ${target} is missing`);
+      }
     }
   }
 });

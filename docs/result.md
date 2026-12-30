@@ -1,10 +1,12 @@
 # 结果文档
 
-`run` 和 `wait` 打印的文档，与 `result.json` 里保存的是同一个，只少一个 `transcript`。这一页有一份完整的示例、逐个字段的说明、几种结局下的字段、任务开始前的错误文档、其他命令打印的文档，以及一次运行留下的文件。字段表在 [README](../README.md) 的"结果文档"一节也有，那里几个字段合并成一行。
+[English](result.en.md)
+
+`run` 和 `wait` 打印的文档，与 `result.json` 里保存的是同一个，只少一个 `transcript`。这一页有一份完整的示例、逐个字段的说明、几种结局下的字段、任务开始前的错误文档、其他命令打印的文档，以及一次运行留下的文件。[CLI 简表](#结果文档)把几个字段合并为一行。
 
 ## 示例从哪里来
 
-这一页和 README 里的 JSON 示例，都是真实的 `bin/codex-bridge` 对着单元测试的假 app-server（`test/fixtures/fake-codex.mjs`）跑出来的，不是真的 Codex。字段、字段的顺序和取值的规则由桥接决定，这部分是真的。id、模型名、用量数字和回复文本是假 app-server 给的。示例只改了三处：工作目录的路径换成了 `/path/to/my-repo`，运行记录的目录换成了以 `…` 开头的路径，几个短对象压成了一行。
+这一页的 JSON 示例，都是真实的 `bin/codex-bridge` 对着单元测试的假 app-server（`test/fixtures/fake-codex.mjs`）跑出来的，不是真的 Codex。字段、字段的顺序和取值的规则由桥接决定，这部分是真的。id、模型名、用量数字和回复文本是假 app-server 给的。示例只改了三处：工作目录的路径换成了 `/path/to/my-repo`，运行记录的目录换成了以 `…` 开头的路径，几个短对象压成了一行。
 
 真实 Codex 上跑过的是同一类任务，记录见 [protocol.md](protocol.md) 的 §14。0.171.0 上一轮（建 `hello.py` 并运行）以 `completed` 结束，用了 10,977 毫秒和 67,630 token，文件由 shell 命令建出。桥接自己也跑过同一类任务（端到端测试的 `run` 用例，0.177.1），那一轮的输出没有留档，所以这里不引用它的数字。
 
@@ -162,6 +164,14 @@
 | `agent` | 对象 | 启动的是哪个 codex：`source` 是找到它的位置（`env`、`app-bundle`、`path`、`known-path`），`cli` 是它的路径，`version` 是它对 `--version` 的回答，`app` 是它所属的 `.app` 目录，别处来的没有这一项，值是 `null` |
 | `files` | 对象 | 这次运行的记录文件的路径：`dir`、`request`、`status`、`events`、`result`、`log`，带 `--record-wire` 时还有 `wire`。命令行和后台进程加上它，库的返回值里没有 |
 
+交互运行的结果还可以在 `files` 前带下列字段。基本示例不包含这些可选字段。
+
+| 可选字段 | 说明 |
+|---|---|
+| `deferredQuestions` | 有界的异步问题记录，可以为空 |
+| `taskState` | 完成轮次留有可续接的未答异步问题时为 `waiting_for_input` |
+| `continuationOf` | 新续接运行引用原 `runId`、`questionId`、`threadId` 和 `turnId` |
+
 续接线程时这几个字段怎么读，见 [unattended.md](unattended.md) 的"续接线程时的设置"：不带 `--mode` 的续接与不带 `--mode` 的新线程得到同样的设置，`mode` 是 `null`，`permissionMode` 说实际用的是 `guarded`；线程在 plan 模式里时是 `plan`。
 
 `permissionMode` 是 `on-request/readOnly` 的情形，桥接只在假 app-server 上见过：线程报告 `on-request` 和 `read-only`，而又不在 plan 模式里。真实 Codex 上没有遇到过。
@@ -196,6 +206,8 @@ Codex 的条目怎样变成一次调用（`src/codex/items.js`）：
 | `sleep` | `sleep` | `sleep` | `{ durationMs }` | `null` |
 
 真实的条目里，实测见过的是 `userMessage`、`agentMessage`、`reasoning`、`commandExecution`、`plan` 和 `sleep`。其余几种的形状读自生成的类型文件 `v2/ThreadItem.ts`，只在假 app-server 上走过。`dynamicToolCall` 只有 host 在 `thread/start` 里登记了动态工具才会出现，桥接不登记。
+
+Codex 可以派子代理。桥接只报告父线程协作事件和短时限、仅取元数据的 `thread/read` 所见角色与昵称。缺失的元数据记为未知，不读取子代理对话或推断身份。字段形状依据生成的协议类型和假服务测试，真实模型任务未实测。父轮是否等待子代理全部结束仍未确认。
 
 `transcript` 里的条目按类型分开：工具调用与 `toolCalls[]` 里是同一份，前面多出 `type`、`startedAtMs`、`completedAtMs`。其余条目是 `userMessage`、`agentMessage`、`reasoning`、`plan` 这类，带 `type`、`id`、`text`（有文本时）、`phase` 和 `questions`（有这两项时），以及 `startedAtMs`、`completedAtMs`。
 
@@ -329,7 +341,7 @@ Codex 的协议不说明一轮写了哪些文件：模型用 shell 写了文件�
 3. 这一轮里 Codex 自己说的话：`warning`、`configWarning`、`guardianWarning` 通知，以及它准备重试的错误。
 4. 线程的说明：续接的线程在 plan 模式里。给没给 `--mode`，是两句中的一句。
 5. 审查者那一条警告，只在审查者不是 `user` 时有，只有一条。
-6. 替调用方做出的决定，按这个顺序各至多一条：被策略拒绝的审批，`onPermission` 拒绝的审批，被策略批准的审批，Codex 自己的审查者做的决定。
+6. 替调用方做出的决定，按这个顺序各至多一条：被策略拒绝的审批，`onPermission` 拒绝的审批，被策略批准的审批，单次产物检查的授权或送达未知，Codex 自己的审查者做的决定。
 
 第 6 组是调用方发现"退出码是 0 而任务没做完"的地方。每条警告在出现时也作为 `warning` 事件说过一次。
 
@@ -538,23 +550,23 @@ plan 模式的一轮，交出的计划就是 `response`：
 `schema` 为 `codex-bridge/watch/1`。每份快照含 `runId`、`cursor`、`reason`、`terminal`、`state` 和 `pending`。待办只列本地 `id` 和 `kind`，包括 `approval`、`userInput` 和 `asyncQuestion`。异步问题可以出现在 `running` 状态。
 
 1. 首次省略游标。已有待办或出现新待办时，`reason` 为 `pending`。使用 `status` 核对仍然有效的请求、内容、范围及期限，再决定如何回应。
-2. 把上次的 `cursor` 原样传给同一次运行的 `--cursor`。待办集合变化时返回 `changed`，包括待办消失。重连时只返回最新集合，中间多次变化会合并。按本地 id 去重，切勿重发没有确认回执的操作。
+2. 把上次的 `cursor` 原样传给同一次运行的 `--cursor`。桥接在待办版本或当前集合变化时返回 `changed`。待办在两次查询间增加再消失，列表也可能与上一次相同。重连时只返回最新集合，中间多次变化会合并。按本地 id 去重，切勿重发没有确认回执的操作。
 3. `timeout` 只表示查询到期，任务继续。继续等待时带上返回的游标。省略游标可再次查看仍在等待的项目。
-4. `terminal: true` 时 `reason` 为 `terminal`，`pending` 为空。停止等待，调用 `wait` 收取结果。重连仍返回终态。进程丢失时返回 `failed` 和 `error.kind: worker-lost`。已完成轮次的未答异步问题另有 `taskState: waiting_for_input`，续接已被认领时为 `continuation_claimed`。
+4. `terminal: true` 时 `reason` 为 `terminal`，`pending` 为空。停止等待，调用 `wait` 收取结果。结果落盘时进程可能还在收尾。重连仍返回终态。进程丢失时返回 `failed` 和 `error.kind: worker-lost`。已完成轮次的未答异步问题另有 `taskState: waiting_for_input`，续接认领后变为 `continuation_claimed`。
 
 `events.ndjson` 含文本，部分撤销和到期事件也没有待办 id。桥接把集合版本和待办一起写入 `status.json`，监听目录中的原子替换，定时复核进程和结果。它不重放日志，不发送控制请求。游标还含待办摘要。旧进程只靠摘要区分集合，无法识别两次读取之间先增加又撤销的待办。
 
-按源码和假服务测试，交互任务的终态快照可带 `approvalWait`。运行进程用单调时钟测量相邻待办快照之间的时间，从公布审批到将它移出待办。人工决定在写出前就移除待办。撤销、超时或结束时，以清理后的快照为准。只统计进入待办的审批，排除提问、直接批准和等待写出回执的时间。旧记录、进程丢失或没有完整记录时省略这个字段。
+按源码和假服务测试，只有交互任务的终态 watch 快照可带 `approvalWait`。运行进程用单调时钟测量相邻待办快照之间的时间，从公布审批到将它移出待办。人工决定在写出前就移除待办。撤销、超时或结束时，以清理后的快照为准。只统计进入待办的审批，排除提问、直接批准和等待写出回执的时间。旧记录、进程丢失或没有完整记录时省略这个字段。
 
 - `count` 是进入待办的审批数。
 - `cumulativeMs` 是各次等待毫秒数之和，同时等待会重复计时。
 - `wallMs` 是至少有一条审批在等待的总毫秒数，重叠部分只算一次。
 
-两项时长分别取整。等待时其他工作可能仍在执行。这些数字不能表示命令或测试耗时，也不能直接用来推算可节省的时间。原来的 `durationMs` 不变。
+两项时长分别取整。等待时其他工作可能仍在执行。这些数字不能表示命令或测试耗时，也不能直接用来推算可节省的时间。原来的 `durationMs` 不变。假服务测试覆盖桥接行为。真实协议命中率和时长尚未实测。
 
 ### 交互任务的待办和回执
 
-本节按桥接源码和 [CLI 的假服务测试](../test/unit/interactive.test.js) 说明，真实 Codex 未实测。交互只增加运行中的状态以及嵌套的记录内容，最终结果仍用原来的 `codex-bridge/run-result/1`。
+本节按桥接源码和 [CLI 的假服务测试](../test/unit/interactive.test.js) 说明，真实 Codex 未实测。0.180.0-alpha.5.1 真实 Codex 的续接观察另见[协议记录（中文）](protocol.md#01800-alpha51-异步问题生命周期)。交互增加运行状态和记录内容，最终结果仍用原来的 `codex-bridge/run-result/1`。
 
 - `interactive: true` 表示启动时已选择交互。`controlActive: true` 表示查到了当前活跃轮次的控制通道。每次用 `status` 获取最新的 `pending[]`。已经结束或失去运行进程时，列表为空。进程意外消失且没有结果时，`status` 报告 `alive: false` 和 `worker-lost`，用 `wait` 收取并记录错误。
 - 每个待办都有本地 `id`、`threadId`、`turnId`、`kind` 和 UTC 时间 `expiresAt`。用本地 `id` 回答，不能用 `questions[].requestId`、`permissions[].requestId` 或 `itemId` 替换它。这些协议 id 在不同连接间可能重复。
@@ -574,7 +586,7 @@ plan 模式的一轮，交出的计划就是 `response`：
 
 问题的 `resolution` 或审批的 `interactive:` 后缀说明结束原因。`withdrawn` 表示服务端已撤回待办，`stopped` 和 `timeout` 表示桥接发起中断，`cancelled` 表示轮次已结束，`expired` 表示异步提问已过期。追加失败时用对应的错误种类。`write-failed` 和 `write-timeout` 表示向原 RPC 写入失败或超过时限。写入途中结束时，`decision` 只能说明当时准备发送的决定，是否送达未知。尚未作决定的审批不会被批准。
 
-`verify <runId> -- npm test` 只在模型轮次完成且 worker 退出后执行调用者指定的程序；将独立结果、命令、时间、退出码和日志路径记录在独立文件，原 result.json 不变。通过只说明这次命令退出成功；验证未执行、失败或中断不得视为通过。并发验证会拒绝；中断留下的锁需人工核实进程已停止后再移除。
+`verify <runId> -- npm test` 只在模型轮次完成且 worker 退出后执行调用者指定的程序；将独立结果、命令、时间、退出码和日志路径记录在独立文件，原 result.json 不变。检查通过只说明该命令成功退出。并发验证会被拒绝。移除中断遗留的锁之前，要确认进程已退出。
 
 | 命令 | 文档 |
 |---|---|
@@ -652,4 +664,101 @@ plan 模式的一轮，交出的计划就是 `response`：
 
 `deferredQuestions[]` 是已完成轮的有限、安全问题数据，不是活动 RPC。每项包括原 `id`、`threadId`、`turnId`、`question`、可选 `options`、时间与 `disposition`。已有 `expiresAt` 只表示先前活跃轮的期限。未答或已明确拒绝追加的项为 `awaiting_continuation`，回执不明确为 `delivery_unknown`（不得重复发送）。若前者存在，`status` 为 `waiting_for_input`、`turnState: completed`、`pending: []`；原 `wait`、`show` 仍为 `state: completed`，携带 `taskState: waiting_for_input`。此时不存在等待服务器 RPC 的进程。
 
-仅在调用者明确授权新一次模型调用时，以 stdin 普通文本运行 `continue <runId> <questionId>`。原线程的设置、最新轮次及完成状态必须匹配。原运行的 `continuation` 是持久化的单次 claim/执行回执；新运行的 `continuationOf` 引用原运行、问题、线程和轮。失败/进程丢失后也不得自动重发。注意 `continue` 启动新轮而非原轮恢复；其退出码遵照 `run`。
+先用 `status` 确认原进程已退出（`alive: false`）。仅在调用者明确授权新一次模型调用时，以 stdin 普通文本运行 `continue <runId> <questionId>`。原线程的设置、最新轮次及完成状态必须匹配。原运行的 `continuation` 是持久化的单次 claim/执行回执；新运行的 `continuationOf` 引用原运行、问题、线程和轮。失败/进程丢失后也不得自动重发。注意 `continue` 启动新轮而非原轮恢复；其退出码遵照 `run`。
+
+## 结果文档
+
+`run` 和 `wait` 打印的文档，与 `result.json` 里保存的是同一个，只少一个 `transcript`。下面是一次 `run` 打印的整份文档。它出自真实的 `bin/codex-bridge`，跑在单元测试的假 app-server 上，不是真的 Codex：字段和顺序由桥接决定，id、模型名、用量和回复文本是假 app-server 的，路径换成了占位符。真实 Codex 上同类任务的版本和记录见[示例从哪里来](#示例从哪里来)。
+
+```json
+{
+  "schema": "codex-bridge/run-result/1",
+  "runId": "20261212-203149-30289f",
+  "state": "completed",
+  "ok": true,
+  "exitCode": 0,
+  "resultType": "success",
+  "sessionId": "th-837fc308",
+  "turnId": "turn-183872bb",
+  "inputId": null,
+  "turnCount": 1,
+  "durationMs": 1,
+  "usage": { "modelRequestCount": 2, "inputTokens": 40897, "outputTokens": 75, "cacheReadTokens": 31488, "cacheWriteTokens": 0, "reasoningOutputTokens": 0, "totalTokens": 40972 },
+  "subagentUsage": null,
+  "toolCalls": [
+    {
+      "toolCallId": "exec-18e8fd21",
+      "tool": "shell",
+      "title": "printf 'hi' > hello.py && cat hello.py",
+      "input": {
+        "command": "/bin/zsh -lc \"printf 'hi' > hello.py && cat hello.py\"",
+        "cwd": "/path/to/my-repo"
+      },
+      "output": "hi\n",
+      "status": "completed",
+      "durationMs": 0,
+      "agentType": null
+    }
+  ],
+  "fileChanges": [ { "path": "/path/to/my-repo/hello.py", "additions": 1, "deletions": 0, "binary": false, "toolNames": [] } ],
+  "response": "Created `hello.py` containing exactly `hi`.",
+  "error": null,
+  "stopReason": null,
+  "title": "",
+  "continuedSession": false,
+  "cwd": "/path/to/my-repo",
+  "mode": "guarded",
+  "permissionMode": "guarded",
+  "planMode": false,
+  "effectiveMode": "guarded",
+  "approvalPolicy": "on-request",
+  "approvalsReviewer": "user",
+  "sandbox": { "type": "workspaceWrite", "writableRoots": [], "networkAccess": false, "excludeTmpdirEnvVar": false, "excludeSlashTmp": false },
+  "model": { "providerId": "fake", "modelId": "fake-model", "options": { "reasoningLevel": "medium" } },
+  "permissions": [],
+  "questions": [],
+  "warnings": [
+    "/path/to/my-repo is not in a git repository, so its files were found by walking the directory. .git, node_modules, .hg, .svn are skipped.",
+    "Codex is ignoring 3 unrecognized configuration settings. Check for typos or deprecated settings."
+  ],
+  "credentialSources": [ "login" ],
+  "hostRequestsNotServed": [],
+  "agent": {
+    "source": "env",
+    "cli": "…/test/fixtures/fake-codex.mjs",
+    "version": "0.0.0-fake",
+    "app": null
+  },
+  "files": { "dir": "…/runs/20261212-203149-30289f", "request": "…/runs/20261212-203149-30289f/request.json", "status": "…/runs/20261212-203149-30289f/status.json", "events": "…/runs/20261212-203149-30289f/events.ndjson", "result": "…/runs/20261212-203149-30289f/result.json", "log": "…/runs/20261212-203149-30289f/worker.log" }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `schema` | 结果文档的版本，现在是 `codex-bridge/run-result/1`。新增字段时这个值不变，读的一方忽略不认识的字段即可。删改字段或改语义时才换新值 |
+| `runId` | 运行的 id，形如 `20261212-203149-30289f` |
+| `state`、`ok`、`exitCode` | `completed` 表示这一轮正常结束。`failed`、`stopped`、`timeout` 都算未完成，此时 `ok` 为 `false` |
+| `resultType` | Codex 自己对这一轮的结论：`success`、`cancelled`、`failed` |
+| `sessionId` | Codex 的线程 id，续接时传给 `--session` |
+| `turnId`、`inputId`、`turnCount`、`durationMs` | 轮次 id、轮次数（启动后为 `1`，开始前中止为 `0`）、恒为 `null` 的输入 id，以及从发送任务到本轮结束的毫秒数 |
+| `usage`、`subagentUsage` | 这一轮自己的 token 用量，各次模型请求之和。`subagentUsage` 恒为 `null`，桥接只听任务所在的线程 |
+| `toolCalls[]` | 每一次工具调用：工具名、可读的标题、输入、输出、状态、耗时。输出超过 4000 个字符时会截断，完整内容用 `show` 看。调用失败时 `status` 为 `error`，被拒绝时是 `declined`。`agentType` 恒为 `null` |
+| `fileChanges[]` | 工作目录里改动过的文件及增删行数，是在目录上量出来的。`toolNames` 只有在补丁工具 `apply_patch` 写了它时才是 `[ "apply_patch" ]`，shell 命令写的文件是空数组 |
+| `response` | agent 最后回复的文本。plan 模式下是计划本身。被中止时它可能为空，或者只是一条中间说明 |
+| `error`、`stopReason` | 这一轮失败时的原因 `{message, code, data}`，`code` 是 Codex 的词，例如 `modelNotFound`。`stopReason` 是桥接自己记下的中止原因（`stopped` 或 `timeout`，没有中止时为 `null`） |
+| `title`、`continuedSession`、`cwd` | 线程的名字，新线程是空字符串。本次是否续接了已有线程。工作目录 |
+| `mode` | 你请求的模式。没有带 `--mode` 时，新线程是 `guarded`，续接时省略该选项是 `null`，一般按 `guarded` 的两项设置运行，plan 线程例外 |
+| `permissionMode`、`planMode`、`effectiveMode` | 线程的设置对应的模式名、这一轮是否在 plan 模式里跑、实际生效的模式。判断时用 `effectiveMode`。`guarded` 和 `edit` 在 Codex 里是同一组设置，报告的是你请求的那个名字 |
+| `approvalPolicy`、`approvalsReviewer`、`sandbox` | 线程报告的审批策略、审查者、沙箱，原样 |
+| `model` | 这一轮实际使用的模型和思考档位，`{providerId, modelId, options: {reasoningLevel}}`。不带 `--model` 时用你在 Codex 里配置的模型 |
+| `permissions[]` | 到达桥接的每一个审批请求和桥接的答复，以及 Codex 自己的审查者做出的决定。`decidedBy` 标明来源，例如 `policy:allow`、`policy:deny`、`hook`、`interactive` 或 `codex:auto_review` |
+| `questions[]` | agent 的提问和处理结果。交互时阻塞问题的 `answered` 和异步问题的 `steer_accepted` 对应不同的应答方式 |
+| `warnings` | 没有中止任务、但会影响你怎么读这一轮的提示。任务没做成时先看这里。它记录被策略批准和拒绝的审批、Codex 自己的警告和重试、审查者不是 `user` 时的说明、续接 plan 线程时的说明，以及量工作目录时的说明 |
+| `credentialSources` | 这一轮的模型请求用的是哪种登录：`["login"]` 是 ChatGPT 账号，`["api-key"]` 是 API 密钥。没有发出模型请求，或者没有登录时是 `[]` |
+| `hostRequestsNotServed` | app-server 发来、桥接没有实现的请求，见 [docs/troubleshooting.md](troubleshooting.md) 的"已知限制" |
+| `agent` | 实际启动的是哪个 codex：来源 `source`、路径 `cli`、版本 `version`、所属的 app `app` |
+| `files` | 本次运行的记录文件：`request`、`status`、`events`、`result`、`log` 各自的路径和目录 `dir`。带 `--record-wire` 时还有 `wire` |
+
+`show <runId>` 输出的文档多一个 `transcript` 字段，它按顺序列出每条用户消息、助手回复和工具调用，含完整的输入输出。
+
+用法错误、环境问题和找不到 run 都发生在任务开始之前，它们同样是 JSON，例如 `{ "state": "failed", "ok": false, "exitCode": 3, "error": { "kind": "environment", "message": "…" }, "hint": "…" }`。

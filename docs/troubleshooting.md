@@ -1,6 +1,6 @@
 # 故障排查与已知限制
 
-[README](../README.md) 的"故障排查"只有最常遇到的几行。这一页按退出码和 `error.kind` 列出调用方会遇到的错误，各自怎么处理，再说后台运行、运行记录、`doctor` 的报告，以及已知限制的全表。
+[English](troubleshooting.en.md)
 
 页中的 JSON 示例来自真实的 `bin/codex-bridge` 对单元测试的假 app-server 的一次运行，路径换成了占位符，与 [result.md](result.md) 的说明相同。
 
@@ -103,8 +103,8 @@
 
 | 现象 | 在结果里的样子 | 处理 |
 |---|---|---|
-| 一条命令或一个补丁被拒绝 | `permissions[]` 里有 `decision` 为 `deny` 的条目。`warnings` 里有一条以 `Unattended run: Codex asked for approval before … and nobody could give it` 开头，末尾列出被拒绝的调用 | 这一步没有执行。agent 只知道请求被拒绝了，不知道原因，可能就此停下。想让它做，换 `--permission-policy allow`，或者用库的 `onPermission` 转给人。想让它换办法，把原因写进任务文本 |
-| 一条命令被 Codex 自己的审查者拒绝 | `permissions[]` 里 `decidedBy` 是 `codex:auto_review`。`warnings` 里有一条以 `Codex's auto_review decided …` 开头 | 同上。想由桥接决定每一个请求，传 `--approvals-reviewer user` |
+| 一条命令或一个补丁被拒绝 | `permissions[]` 里有 `decision` 为 `deny` 的条目。`warnings` 里有一条以 `Unattended run: Codex asked for approval before … and nobody could give it` 开头，末尾列出被拒绝的调用 | 这一步没有执行。agent 只知道请求被拒绝了，不知道原因，可能就此停下。要由人判断是否允许，用交互模式或库的 `onPermission`。想让它换办法，把原因写进任务文本 |
+| 一条命令被 Codex 自己的审查者拒绝 | `permissions[]` 里 `decidedBy` 是 `codex:auto_review`。`warnings` 里有一条以 `Codex's auto_review decided …` 开头 | 同上。传 `--approvals-reviewer user` 让到达桥接的请求由 host 处理 |
 | agent 提过问 | `questions[]` 里有条目 | 它按自己的判断继续了。知道答案就带 `--session` 再跑一轮，把答案写进任务文本 |
 | 某个工具用不了 | `hostRequestsNotServed` 不是空的，或者 `warnings` 里有一句以 `Codex's reason` 开头 | 列在 `hostRequestsNotServed` 里的请求桥接不实现，见 [unattended.md](unattended.md)。MCP 工具来自你的 Codex 配置，桥接不登记工具，也没有授信的命令 |
 
@@ -117,7 +117,7 @@
 - `stop <runId>` 向后台进程发 SIGTERM，这一轮被中断，运行以 `stopped` 收尾，退出码 `5`。`stop` 打印的就是任务自己的结果。
 - 任务在 `stop` 到达前已经结束了，`stop` 直接打印任务自己的结果，不会把结果改成"已中止"。
 - 跑这次任务的进程已经不在了（崩溃或重启之后），`stop` 不向任何进程发信号，即使它的 pid 已经被别的进程占用。它报一个 `bridge` 错误，退出码 `1`，并把这次运行标成失败。
-- `wait` 发现进程没有了而结果还在，报 `worker-lost`，退出码 `1`，`error.message` 指向 `worker.log`。
+- `wait` 发现进程没有了而结果还没写出，报 `worker-lost`，退出码 `1`，`error.message` 指向 `worker.log`。
 - `stop` 等了 30 秒任务没有停，就 `SIGKILL`，再等 2 秒确认进程消失，然后读一次结果：这之间写下的结果照常打印；没有结果就报 `stopped` 错误，退出码 `5`（`src/cli.js` 的 `STOP_GRACE_MS` 和 `KILL_WAIT_MS`）。
 - 中止请求到达时这一轮已经结束、桥接还在收尾，报告和退出码都是任务自己的，不会被改成 `timeout` 或 `stopped`。
 - `run` 收到 SIGINT 或 SIGTERM 也是这样收尾。SIGINT 是 Ctrl-C。
@@ -128,7 +128,7 @@
 
 每次运行留下哪些文件，字段各是什么，见 [result.md](result.md) 的"运行留下的文件"。用 `status <runId>` 看状态和最近 15 行进度，`log <runId>` 看事件整理出的纯文本进度，`show <runId>` 看结果和对话记录。交互模式不保存 app-server 的 stderr，报文记录只保留元数据。
 
-交互控制的问题按桥接源码和假服务测试排查，真实 Codex 未实测。先核对运行 id、系统用户、`CODEX_BRIDGE_HOME` 和 `controlActive`。本机需要允许 `/bin/ps` 查询及 Unix 套接字通信。`steer-unsupported` 表示服务端不认识该方法，`steer-rejected` 表示服务端拒绝了请求。`ack-mismatch`、`delivery-unknown` 和连接中断都不能判断模型是否采纳。不要自动重发。等待任务结束后再考虑用 `--session` 续接。
+交互控制的问题按桥接源码和假服务测试排查，真实 Codex 的已完成轮次续接观察见[操作指南](workflows.md#在当前轮次里交互)。先核对运行 id、系统用户、`CODEX_BRIDGE_HOME` 和 `controlActive`。本机需要允许 `/bin/ps` 查询及 Unix 套接字通信。`steer-unsupported` 表示服务端不认识该方法，`steer-rejected` 表示服务端拒绝了请求。`ack-mismatch`、`delivery-unknown` 和连接中断都不能判断模型是否采纳。不要自动重发。等待任务结束后再考虑用 `--session` 续接。
 
 - 记录默认保留 14 天，只删结束了的。一个运行的状态停在 `starting` 或 `running`，而它的进程早就不在了，`list` 会一直列着它，清理也不会删它。对它跑一次 `wait` 或 `stop`，它被标成失败，之后按期删除。
 - `status.json` 读不出一个 JSON 对象时，`status`、`show`、`stop`、`wait` 和 `log --follow` 报 `bridge` 错误，退出码 `1`，`error.message` 指出这个文件。
@@ -149,7 +149,7 @@
 
 候选里有的答不上 `--version`、而另一个答上了，这不算问题：桥接不启动答不上的那些。
 
-`doctor` 不调用模型，不花 token。默认它启动一个 app-server，问三件不花钱的事：握手能不能完成，有没有登录，新线程默认用哪个模型。第三件是因为实测（0.171.0，`m1.ndjson`）一个二进制能完成握手，却不认识配置里的默认模型，一轮以 `modelNotFound` 失败，而握手不暴露这件事。问的时候开的是一个不留盘的线程。`--no-probe` 只看候选和版本，什么都不启动。
+`doctor` 不调用模型，不花 token。默认它启动一个 app-server，问三件不花钱的事：握手能不能完成，有没有登录，新线程默认用哪个模型。第三件是因为实测（0.171.0，`m1.ndjson`）一个二进制能完成握手，却不认识配置里的默认模型，一轮以 `modelNotFound` 失败，而握手不暴露这件事。问的时候开的是一个不留盘的线程。`--no-probe` 只运行候选的版本检查，不启动 app-server。
 
 报告里不会有邮箱和账号 id。`account` 只有 `authMode`、`planType` 和 `requiresOpenaiAuth`。
 
@@ -157,7 +157,7 @@
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `command not found: codex-bridge` | 没有建软链接，或者这个 shell 的 `PATH` 里没有它 | 按 [README](../README.md) 的"安装"建软链接，或者在命令里写仓库的全路径 |
+| `command not found: codex-bridge` | 没有建软链接，或者这个 shell 的 `PATH` 里没有它 | 按[安装指南](workflows.md#安装)建软链接，或者在命令里写仓库的全路径 |
 | stderr 上 `codex-bridge: no Node.js runtime found`，退出码 `127` | 启动脚本找不到 Node.js 20 或更新的版本 | 装 Node.js，或者设 `CODEX_BRIDGE_NODE` |
 | 退出码 `3`，`Codex was not found` | 四处都没有 codex | 装桌面 app 或 CLI，或者设 `CODEX_BRIDGE_CODEX` |
 | 退出码 `1`，`error.kind` 是 `spawn` | 找到的二进制起不了 app-server。`CODEX_BRIDGE_CODEX` 指错了东西时常见 | 跑 `doctor`，它会列出每个候选 |
@@ -166,7 +166,7 @@
 | 退出码 `0`、`ok` 是 `true`，agent 说有一步没做 | 那一步被拒绝了，或者它提的问题没有人回答 | 见"退出码是 0，但任务没做完" |
 | `--session` 之后这一轮只出了计划，没有改文件 | 线程在 plan 模式里，它自己留在那里 | 这正是不带 `--mode` 的含义。要它改文件，带 `--mode guarded`、`build`、`edit` 或 `yolo`，线程从此离开 plan 模式 |
 | `--session` 之后这一轮能改文件了，我以为还是只读 | 不带 `--mode` 的续接与不带 `--mode` 的新线程一样，按 `guarded` 跑，线程不继承上一次的模式 | 要只读就带 `--mode plan` |
-| `warnings` 里有一条 `Unattended run: this thread's approvalsReviewer is …` | 线程的审查者不是 `user`，Codex 自己的审查者先决定它有结论的请求 | `permissions[]` 只记桥接被问到的和审查者决定的。想每一个都由桥接决定，传 `--approvals-reviewer user` |
+| `warnings` 里有一条 `Unattended run: this thread's approvalsReviewer is …` | 线程的审查者不是 `user`，Codex 自己的审查者先决定它有结论的请求 | `permissions[]` 只记桥接被问到的和审查者决定的。传 `--approvals-reviewer user`，让到达桥接的请求由 host 处理 |
 | 退出码 `4`，`response` 是半句话 | `--timeout` 到点时回答还在到 | 先读 `response`。加大 `--timeout`，或者改用 `start` + `wait` |
 | `wait` 退出码 `4`，运行还在跑 | `wait --timeout` 到点了 | 再 `wait` 一次，不带 `--timeout` 就一直等 |
 | 退出码 `1`，`error.kind` 是 `agent-exit` | app-server 退出了 | 读 `error.message` 末尾的 stderr，跑 `doctor` |
@@ -199,3 +199,4 @@
 12. 成本。实测的一轮简单任务（0.171.0，建一个文件并运行）用了 67,630 token，耗时 10,977 毫秒（protocol.md §14）。0.177.1 上的同类任务跑过，输出没有留档，没有可引用的数字。按你的 ChatGPT 套餐计。
 13. 环境变量原样传给 app-server，桥接一个都不剔除。从 Codex 自己的终端里调用时，Codex 注入的变量也在里面，这种情况没有测过。
 14. 不带 `--mode` 续接一条 plan 线程，比别的运行多启动一个 app-server。多花多少时间，没有量过。原因见 [unattended.md](unattended.md) 的"续接线程时的设置"。
+15. 有界 watch 快照、限定为 stat 的单次审批、终态审批等待统计以桥接源码及假服务测试为据，未实测真实协议命中率或时长。

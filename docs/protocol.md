@@ -1,5 +1,7 @@
 # Codex app-server 协议笔记
 
+本页是中文协议笔记与历史实测记录。日常操作见[操作指南](workflows.md)或 [English workflows](workflows.en.md)，当前桥接的行为见[审批策略](unattended.md)和[结果参考](result.md)。
+
 本文记录 `codex-bridge` 依赖的 `codex app-server` 协议事实。源码是 openai/codex 的 tag `rust-v0.171.0`（提交 `ccf9be8c`）。实测用本机安装的 0.177.1（桌面 app 自带的二进制）和 0.171.0（独立安装的 CLI），另有 0.174.0-alpha.17 的只读探测。每条实测写明版本，两个版本行为不同的地方单独指出。
 
 目的：Codex 升级后桥接出问题时，对照这里判断是协议变了还是环境变了。
@@ -572,3 +574,7 @@ core 的错误怎样映射过来（`codex-rs/protocol/src/error.rs:569-615`）�
 - 明确取得授权的一次 `continue` 先发出 `thread/resume`、`thread/turns/list` 再发出一次 `turn/start`，成功退出 0，返回唯一标记 `CB_PROOF_B_826C`。两轮线程 id 相同而轮 id 不同，`continuedSession: true` 且 `continuationOf` 和原运行的回执匹配；计划模式、`on-request`、`user`、只读沙箱及关闭网络访问设置完全相同。
 - 原轮两个模型请求，新轮一个模型请求（合计两轮、三个模型请求），皆报告 `credentialSources: ["login"]`。没有自动重试、没有另外启动任务、没有工具调用及工作目录文件变更；私有回答提示全文未出现在 bridge wire 记录里。
 - 离线完整 suite 为 256/256；真实阻塞 RPC、活跃轮 steer 与 inactive-turn/迟到 ACK 竞态仍只有确定性 fake 回放的验证，不将此次实测扩展为那些路径的真实验证。
+
+### watch 与单次产物授权的验证范围
+
+以下功能依据当前桥接源码和假 app-server 测试：[watch 快照和终态审批等待](result.md#等待审批提问和本轮结束)、[macOS 单次 stat 授权](unattended.md#给一项测试产物检查预先授权)。真实 Codex 协议的匹配率和等待时长没有实测。§4 的历史命令审批包含登录 shell 包装，这种报文不会命中当前的单次授权。
